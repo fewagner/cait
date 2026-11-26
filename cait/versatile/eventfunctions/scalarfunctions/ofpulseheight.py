@@ -490,17 +490,31 @@ def make_residual_chi2(sev, sev_eval_pos, noise_models, filter_groups,
  
     # Compute NPS normalization
     norm = n_samples / (2 * dt_us * 1e-6)
- 
-    # Invert the noise covariance matrices per group, then pad and stack them to have shape (n_groups, n_freqs, max_g_size, max_g_size)
-    inverse_cov = _pad_stack([_inverse(nm, norm) for nm in noise_models])
-    weighted_inverse_cov = 2 * inverse_cov # Each complex bin has weight 2 (rfft only gives half spectrum)
 
-    # Channels of each filter group; a one-channel group lists its channel
-    # twice, so that the kernels need no special case.
+    # Convert filter_groups to a list of tuples
     groups = [(group,) if isinstance(group, (int, np.integer)) else tuple(group)
           for group in filter_groups]
-    grouped_channels = _pad_channels(groups, inverse_cov.shape[-1])
+    # Invert the noise covariance matrices
+    inverses = [_inverse(nm, norm) for nm in noise_models]
+
+    # Check that the NCM and channel groups have matching dimensions
+    for k, (inv, group) in enumerate(zip(inverses, groups)):
+        if inv.shape[-1] != len(group):
+            raise ValueError(
+                f"Filter group {k} has {len(group)} channel(s), but its noise model "
+                f"has size {inv.shape[-1]}"
+            )
  
+    #Pad and stack the inverse NCMs to have shape (n_groups, n_freqs, max_g_size, max_g_size)
+    inverse_cov = _pad_stack(inverses)
+    # Pad channels so that each tuple has the same length
+    grouped_channels = _pad_channels(groups, inverse_cov.shape[-1])
+
+    #Weigh the COV matrices: each complex bin has weight 2 (rfft only gives half spectrum), except the last bin (Nyquist)
+    w = np.full(inverse_cov.shape[1], 2.0)
+    w[-1] = 1.0
+    weighted_inverse_cov = inverse_cov * w[None, :, None, None]
+
     # N-1 real data points per channel (DC excluded), minus the fitted
     # parameters: the amplitude, plus the pulse position if it was searched.
     n_channels_per_group = np.array([len(group) for group in groups])
@@ -712,7 +726,7 @@ class OFPulseHeight(ScalarFncBaseclass):
                 raise ValueError(f"Values in 'filter_groups' have to specify valid channel indices. Got index {i} but number of channels is {self._n_channels}.")
 
         if self._calc_chi2 and str(kwargs.get("method", "")).lower() == "linear_pad":
-            raise NotImplementedError("Chi-squared calculation is not yet implemented for `method='linear_pad'`.")
+            raise NotImplementedError("Chi-squared calculation is not implemented for `method='linear_pad'`.")
 
         self._filter_groups = filter_groups
         self._n_filters = len(filter_groups)
