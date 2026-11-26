@@ -259,43 +259,63 @@ def _inverse(noise_model, norm):
     """
     Calculate the inverse of the NPS/NCM for every filter group.
  
-    Noise power spectra (one channel) and noise covariance matrices (two channels) are converted to the same shape ``(F, 2, 2)``, where ``F=M//2+1`` is the number of frequency bins and M the record window length. For a one-channel group only the entry ``[0, 0]`` is used (the other entries are zero).
-    
-    :param noise_model: The noise model (in V²/Hz) of the filter group. Either a noise power spectrum (NPS) of shape ``(F,)`` for a one-channel group, or a noise covariance matrix (NCM) of shape ``(2, 2, F)`` for a two-channel group 
+    Noise covariance matrices are converted to the same shape ``(F, R, R)``, where ``F=M//2+1`` is the number of frequency bins, M the record window length and R the size of the group.
+
+    :param noise_model: The noise model (in V²/Hz) of the filter group. Either a noise power spectrum (NPS) of shape ``(F,)`` for a one-channel group, or a noise covariance matrix (NCM) of shape ``(R, R, F)`` for a R-channel group. 
     :type noise_model: np.ndarray
     :param norm: Factor to convert the NPS (in V²/Hz) into the squared Fourier coefficients of the noise. It is ``M/(2*dt)``, where ``dt`` is the time between two samples in seconds.
     :type norm: float
  
-    :return: The inverted NPS/NCM. Has shape ``(F, 2, 2)``.
+    :return: The inverted NPS/NCM. Has shape ``(F, R, R)``.
     :rtype: np.ndarray
     """
     noise_model = np.asarray(noise_model)
-    if noise_model.ndim == 1:                    # NPS -> (1, 1, n_freqs)
+    if noise_model.ndim == 1:                        # NPS: (n_freqs) -> (1, 1, n_freqs)
         noise_model = noise_model.real[None, None]
-    noise_model = np.moveaxis(noise_model, -1, 0)    # -> (n_freqs, n_ch, n_ch)
-    n_channels = noise_model.shape[-1]
-    inverse_cov = np.zeros((len(noise_model), 2, 2), dtype=np.complex128)
+    noise_model = np.moveaxis(noise_model, -1, 0)    #NCM: (n_ch, n_ch, n_freqs) -> (n_freqs, n_ch, n_ch)
+    inverse_cov = np.zeros(noise_model.shape, dtype=np.complex128)
     
     # The 0-th bin is not inverted (its noise power is zero after baseline removal) and stays 0, so it does not contribute to chi2.
-    inverse_cov[1:, :n_channels, :n_channels] = np.linalg.inv(noise_model[1:] * norm)
+    inverse_cov[1:] = np.linalg.inv(noise_model[1:] * norm)
     return inverse_cov
  
- 
+def _pad_stack(matrices):
+    """Stack per-group matrices of shape (F, R, R) into (n_groups, F, S, S), zero-padded to S = maximum group size."""
+    max_size = max(inv.shape[-1] for inv in matrices)
+    out = np.zeros((len(matrices), matrices[0].shape[0], max_size, max_size), dtype=np.complex128)
+    for k, inv in enumerate(matrices):
+        size = inv.shape[-1]
+        out[k, :, :size, :size] = inv
+    return out
+
+def _pad_channels(groups, max_size):
+    """Pad each group's channel list to max_size, shape (n_groups, max_size).
+
+    Padded slots repeat the group's first channel (any valid index works,
+    since the matching rows/columns of the inverse covariance are zero).
+    """
+    out = np.empty((len(groups), max_size), dtype=np.int64)
+    for k, channels in enumerate(groups):
+        out[k, :len(channels)] = channels
+        out[k, len(channels):] = channels[0]
+    return out
 
 @numba.guvectorize(
     [(
+        # Inputs ---------------------------
         numba.float64[:, :],           # event (n_channels, n_event_samples)
         numba.float64[:, :],           # sev   (n_channels, n_samples)
         numba.float64[:],              # pulse_heights (n_groups,)
         numba.int64[:],                # eval_pos (n_groups,), event evaluation position
         numba.int64[:],                # sev_eval_pos (n_groups,), SEV evaluation position
-        numba.int64[:, :],             # channels (n_groups, 2); 1-ch group = (c, c)
+        numba.int64[:, :],             # channels (n_groups, max_g_size); 1-ch group = (c, c, ...)
+        # Outputs --------------------------
         numba.float64[:, :],           # residual (n_channels, n_samples)
     )],
-    "(c,e),(c,n),(g),(g),(g),(g,w)->(c,n)",
+    "(c,e),(c,n),(g),(g),(g),(g,r)->(c,n)",
     nopython=True, cache=True,
 )
-def _time_domain_residual(event, sev, pulse_heights, eval_pos, sev_eval_pos, channels, residual):
+def _time_domain_residual(event, sev, pulse_heights, eval_pos, sev_eval_pos, grouped_channels, residual):
     """
     Calculate the residual between the events and the scaled standard event (SEV) in the time domain, i.e. ``residual = event_window - pulse_height * sev``, where ``event_window`` is the part of the event whose pulse is aligned with the pulse of the SEV.
  
@@ -313,8 +333,8 @@ def _time_domain_residual(event, sev, pulse_heights, eval_pos, sev_eval_pos, cha
     :type eval_pos: np.ndarray
     :param sev_eval_pos: The evaluation position of the SEV for each filter group, shape (G,).
     :type sev_eval_pos: np.ndarray
-    :param channels: The channels of each filter group, shape (G, 2). A one-channel group lists its channel twice.
-    :type channels: np.ndarray
+    :param grouped_channels: The channels of each filter group, shape (G, S). A one-channel group lists its channel S times, where is is the maximum group size.
+    :type grouped_channels: np.ndarray
  
     :return: The residual. Has shape (N, M), or (L, N, M) for a batch of events.
     :rtype: np.ndarray
@@ -326,9 +346,9 @@ def _time_domain_residual(event, sev, pulse_heights, eval_pos, sev_eval_pos, cha
     extra_samples = event.shape[-1] - n_samples
     for group in range(pulse_heights.shape[0]):
         shift = eval_pos[group] - sev_eval_pos[group]
-        for slot in range(2):
-            channel = channels[group, slot]
-            if slot == 1 and channel == channels[group, 0]:
+        for slot in range(grouped_channels.shape[-1]):
+            channel = grouped_channels[group, slot]
+            if slot == 1 and channel == grouped_channels[group, 0]:
                 continue                                  # 1-ch group: don't process the second fictitious channel
             if extra_samples == 0:
                 # Shift the event circularly: shifted_event[i] = shifted_event[(i + shift)]
@@ -356,56 +376,53 @@ def _time_domain_residual(event, sev, pulse_heights, eval_pos, sev_eval_pos, cha
     [(
         # Inputs ---------------------------
         numba.complex128[:, :],        # residual_fft (n_channels, n_freqs)
-        numba.int64[:, :],             # grouped_channels (n_groups, 2); 1-ch group = (c, c)
-        numba.complex128[:, :, :, :],  # weighted_inverse_cov (n_groups, n_freqs, 2, 2)
+        numba.int64[:, :],             # grouped_channels (n_groups, max_g_size); 1-ch group = (c, c, ...)
+        numba.complex128[:, :, :, :],  # weighted_inverse_cov (n_groups, n_freqs, max_g_size, max_g_size)
         # Outputs --------------------------
         numba.float64[:],              # chi2 (n_groups,)
     )],
-    "(n,f),(g,w),(g,f,r,s)->(g)",
+    "(n,f),(g,s),(g,f,s,s)->(g)",
     nopython=True, cache=True,
 )
 def _residual_of_chi2(residual_fft, grouped_channels, weighted_inverse_cov, chi2):
     """
     Calculate the chi2 of every filter group from the Fourier transform of the residual.
  
-    For every frequency, the residual squared is weighted with the inverse NPS/NCM, and the results are summed over all frequencies: ``chi2 = sum_f residual^H W residual``, where ``W`` is the weighted inverse noise matrix. Since ``W`` is Hermitian, this can be written as: ``W00 |res0|^2 + W11 |res1|^2 + 2 Re(conj(res0) W01 res1)``. For a one-channel group, ``W11`` and ``W01`` are zero, and only the first term remains.
+    For every frequency, the residual squared is weighted with the inverse NPS/NCM, and the results are summed over all frequencies: ``chi2 = sum_f residual^H W residual``, where ``W`` is the weighted inverse noise matrix. Since ``W`` is Hermitian, this can be written as: ``W_ii |res_i|^2 + 2 Re(conj(r_i) W_ij r_j)``.
  
     Note that this is a ``numba`` pre-compiled function which automatically dispatches additional dimensions. Also note that the function signature includes the outputs as well (as this is the mechanism required by ``numpy``/``numba``).
  
     :param residual_fft: The Fourier transform (``np.fft.rfft``) of the residual. Has to have shape (N, F), where N is the number of channels and F is the number of frequency bins. Can also have shape (L, N, F) in which case it is treated as a batch of L (multi-channel) events. The output will then be of shape (L, G) as well.
     :type residual_fft: np.ndarray
-    :param grouped_channels: Integer array that specifies which channels belong to which filter group. Has shape (G, 2), where G is the number of filter groups. For a two-channel group, it contains both channels. For a one-channel group, it contains the same channel twice.
+    :param grouped_channels: Integer array that specifies which channels belong to which filter group. Has shape (G, S), where G is the number of filter groups, and S is the maximum size of a group. For a S-channel group, it contains all the channels. For a one-channel group, it contains the same channel S times.
     :type grouped_channels: np.ndarray
-    :param weighted_inverse_cov: The inverse noise covariance matrices, multiplied with the weight of each frequency bin (see 'make_residual_chi2'). Has to have shape (G, F, 2, 2). For one-channel groups, only the entry [0, 0] of each matrix is used.
+    :param weighted_inverse_cov: The inverse noise covariance matrices, multiplied with the weight of each frequency bin (see 'make_residual_chi2'). Has to have shape (G, F, S, S). For one-channel groups, only the entry [0, 0] of each matrix is used.
     :type weighted_inverse_cov: np.ndarray
  
     :return: The chi2 value of each filter group. Has shape (G,), or (L, G) for a batch of events.
     :rtype: np.ndarray
     """
-    # Initialize the output array with zeros (in place, i.e. the array that
-    # numba passes in is filled, no new array is created).
-    for group in range(chi2.shape[-1]):
-        chi2[group] = 0.0
- 
+    n_members = grouped_channels.shape[-1]
     for group in range(grouped_channels.shape[-2]):
-        channel0, channel1 = grouped_channels[group, 0], grouped_channels[group, 1]
         total = 0.0
         for freq in range(residual_fft.shape[-1]):
-            residual0 = residual_fft[channel0, freq]
-            residual1 = residual_fft[channel1, freq]
-            total += (
-                weighted_inverse_cov[group, freq, 0, 0].real
-                * (residual0.real**2 + residual0.imag**2)
-                + weighted_inverse_cov[group, freq, 1, 1].real
-                * (residual1.real**2 + residual1.imag**2)
-                + 2.0 * (residual0.conjugate()
-                         * weighted_inverse_cov[group, freq, 0, 1]
-                         * residual1).real
-            )
+            for i in range(n_members):
+                res_i = residual_fft[grouped_channels[group, i], freq]
+                # Diagonal term: W_ii |r_i|^2 (W_ii is real for Hermitian W)
+                total += (
+                    weighted_inverse_cov[group, freq, i, i].real
+                    * (res_i.real**2 + res_i.imag**2)
+                )
+                # Off-diagonal: W is Hermitian, so (i,j) and (j,i) combine into 2 Re(conj(r_i) W_ij r_j)
+                for j in range(i + 1, n_members):
+                    res_j = residual_fft[grouped_channels[group, j], freq]
+                    total += 2.0 * (
+                        res_i.conjugate() * weighted_inverse_cov[group, freq, i, j] * res_j
+                    ).real
         chi2[group] = total
  
  
-def _chi2(event, pulse_heights, eval_pos, *, sev, sev_eval_pos, channels,
+def _chi2(event, pulse_heights, eval_pos, *, sev, sev_eval_pos, grouped_channels,
           weighted_inverse_cov, dof):
     """
     Calculate the chi2 and the reduced chi2 of the fit of the SEV to the event, for every filter group.
@@ -423,9 +440,9 @@ def _chi2(event, pulse_heights, eval_pos, *, sev, sev_eval_pos, channels,
     :type sev: np.ndarray
     :param sev_eval_pos: The evaluation positions of the SEV, one for each filter group. Has to have shape (G,).
     :type sev_eval_pos: np.ndarray
-    :param channels: Integer array that specifies which channels belong to which filter group. Has shape (G, 2). For a one-channel group, it contains the same channel twice.
-    :type channels: np.ndarray
-    :param weighted_inverse_cov: The inverse noise covariance matrices, multiplied with the weight of each frequency bin. Has shape (G, F, 2, 2), where F = M//2+1.
+    :param grouped_channels: Integer array that specifies which channels belong to which filter group. Has shape (G, S). For a one-channel group, it contains the same channel S times.
+    :type grouped_channels: np.ndarray
+    :param weighted_inverse_cov: The inverse NPSs/NCMs, multiplied with the weight of each frequency bin. Has shape (G, F, S, S), where F = M//2+1.
     :type weighted_inverse_cov: np.ndarray
     :param dof: The degrees of freedom of each filter group. Has shape (G,).
     :type dof: np.ndarray
@@ -439,10 +456,10 @@ def _chi2(event, pulse_heights, eval_pos, *, sev, sev_eval_pos, channels,
         np.asarray(pulse_heights, dtype=np.float64),
         np.asarray(eval_pos, dtype=np.int64),
         sev_eval_pos,
-        channels,
+        grouped_channels,
     )
     chi2 = _residual_of_chi2(
-        np.fft.rfft(residual, axis=-1), channels, weighted_inverse_cov
+        np.fft.rfft(residual, axis=-1), grouped_channels, weighted_inverse_cov
     )
     return chi2, chi2 / dof
  
@@ -456,7 +473,7 @@ def make_residual_chi2(sev, sev_eval_pos, noise_models, filter_groups,
     :type sev: np.ndarray
     :param sev_eval_pos: The evaluation positions of the filtered SEV, one for each filter group. Has to have shape (G,), where G is the number of filter groups.
     :type sev_eval_pos: np.ndarray
-    :param noise_models: The noise models in V²/Hz. Has to be a list with one entry for each filter group: a noise power spectrum (NPS) of shape (M//2+1,) for a one-channel group, or a noise covariance matrix (NCM) of shape (2, 2, M//2+1) for a two-channel group.
+    :param noise_models: The noise models in V²/Hz. Has to be a list with one entry for each filter group: a noise power spectrum (NPS) of shape (M//2+1,) for a one-channel group, or a noise covariance matrix (NCM) of shape (R, R, M//2+1) for a R-channel group.
     :type noise_models: List[np.ndarray]
     :param filter_groups: The filter groups, i.e. a list of integers (one-channel groups) and tuples of two integers (two-channel groups). See :class:`OFPulseHeight`.
     :type filter_groups: List[Union[int, Tuple[int]]]
@@ -474,15 +491,15 @@ def make_residual_chi2(sev, sev_eval_pos, noise_models, filter_groups,
     # Compute NPS normalization
     norm = n_samples / (2 * dt_us * 1e-6)
  
+    # Invert the noise covariance matrices per group, then pad and stack them to have shape (n_groups, n_freqs, max_g_size, max_g_size)
+    inverse_cov = _pad_stack([_inverse(nm, norm) for nm in noise_models])
+    weighted_inverse_cov = 2 * inverse_cov # Each complex bin has weight 2 (rfft only gives half spectrum)
+
     # Channels of each filter group; a one-channel group lists its channel
     # twice, so that the kernels need no special case.
     groups = [(group,) if isinstance(group, (int, np.integer)) else tuple(group)
-              for group in filter_groups]
-    channels = np.array([(group[0], group[-1]) for group in groups], dtype=np.int64)
- 
-    # Inverse noise covariance per group, shape (n_groups, n_freqs, 2, 2), multiplied by the bin weights.
-    inverse_cov = np.stack([_inverse(noise_model, norm) for noise_model in noise_models])
-    weighted_inverse_cov = 2 * inverse_cov # Each complex bin has weight 2 (rfft only gives half spectrum)
+          for group in filter_groups]
+    grouped_channels = _pad_channels(groups, inverse_cov.shape[-1])
  
     # N-1 real data points per channel (DC excluded), minus the fitted
     # parameters: the amplitude, plus the pulse position if it was searched.
@@ -492,7 +509,7 @@ def make_residual_chi2(sev, sev_eval_pos, noise_models, filter_groups,
  
     sev_eval_pos = np.asarray(sev_eval_pos, dtype=np.int64)
  
-    return partial(_chi2, sev=sev, sev_eval_pos=sev_eval_pos, channels=channels,
+    return partial(_chi2, sev=sev, sev_eval_pos=sev_eval_pos, grouped_channels=grouped_channels,
                    weighted_inverse_cov=weighted_inverse_cov, dof=dof)
 
 class OFPulseHeight(ScalarFncBaseclass):
@@ -509,13 +526,13 @@ class OFPulseHeight(ScalarFncBaseclass):
     :type sev: np.ndarray
     :param filter_groups: Only relevant if you intend to use 2D filtering. Here, you may specify which filters/channels should be filtered together (producing one output trace). Has to be a list of integers (specifying channels that should be filtered with the regular 1D filter) and tuples of integers (specifying channels that should be filtered together using the 2D filter). E.g. the argument ``[(0, 1), 2]`` would apply the 2D filter to channels 0 and 1 together, and the 1D filter to channel 2. You may only specify each channel exactly once. Defaults to None, i.e. all channels are treated independently and no 2D optimum filtering is applied.
     :type filter_groups: List[Union[int, Tuple[int]]], optional
-    :param max_search: A list (one entry for each channel, or channel group in case you use a 2D filter) that specifies where to evaluate the filtered trace or where to look for maxima (potentially relative to another channel). If the entry is an integer ``k``, the filtered trace is evaluated at that integer ``k``. If the entry is a tuple of integers ``(a, b)``, the maximum is searched in the interval ``(a, b)``. If the entry is a tuple of floats ``(x, y)``, the maximum is searched in the interval ``(record_length*x, record_length*y)``, i.e. a float tuple specifies the search range relative to the record window. If the entry in ``relative_to`` of the respective channel is ``None``, the evaluation at ``k``, or search in ``(a, b)``/``(x, y)`` are absolute, i.e. relative to the full record window. If the entry in ``relative_to`` specifies another channel, the evaluation is done relative to the evaluation position of that channel. E.g. if channel 0 is evaluated at sample ``r`` (either because the user specified evaluation at ``r`` or because the maximum was found at ``r``) and channel 1's ``relative_to`` is channel 0 and its ``max_search`` is -10, then the filtered trace of channel 1 is evaluated 10 samples before the evaluation position of channel 0. Defaults to None, i.e. all evaluations are global. Defaults to ``(0.2, 0.4)``, i.e. searching between 20% and 40% of the record window for all channels.
+    :param max_search: A list (one entry for each channel, or channel group in case you use a N-D filter) that specifies where to evaluate the filtered trace or where to look for maxima (potentially relative to another channel). If the entry is an integer ``k``, the filtered trace is evaluated at that integer ``k``. If the entry is a tuple of integers ``(a, b)``, the maximum is searched in the interval ``(a, b)``. If the entry is a tuple of floats ``(x, y)``, the maximum is searched in the interval ``(record_length*x, record_length*y)``, i.e. a float tuple specifies the search range relative to the record window. If the entry in ``relative_to`` of the respective channel is ``None``, the evaluation at ``k``, or search in ``(a, b)``/``(x, y)`` are absolute, i.e. relative to the full record window. If the entry in ``relative_to`` specifies another channel, the evaluation is done relative to the evaluation position of that channel. E.g. if channel 0 is evaluated at sample ``r`` (either because the user specified evaluation at ``r`` or because the maximum was found at ``r``) and channel 1's ``relative_to`` is channel 0 and its ``max_search`` is -10, then the filtered trace of channel 1 is evaluated 10 samples before the evaluation position of channel 0. Defaults to None, i.e. all evaluations are global. Defaults to ``(0.2, 0.4)``, i.e. searching between 20% and 40% of the record window for all channels.
     :type max_search: List[Union[int, float, Tuple[Union[int, float]]]], optional
     :param relative_to: Together with ``max_search``, you can specify relations between the filter evaluations of different channels. Has to be a list (one entry for each channel, or channel group in case you use a 2D filter). For ``None`` entries, the respective channel will have its maxima searched (or evaluated) **globally** (relative to the full record window) according to the respective entry in ``max_search``. If it is an integer ``c``, the evaluation is performed **relative to the evaluation index** of channel ``c``. This evaluation index can either result from a fixed evaluation position (specified in ``max_search``) or an actual maximum search. Defaults to ``None``, i.e. independent evaluation for all channels.
     :type relative_to: List[int], optional
     :param peak_rms_width: The number of samples before and after the filter evaluation sample that are used for calculating the filter RMS value. Defaults to 5 samples
     :type peak_rms_width: int, optional
-    :param nps: The NPS/NCM(s) of the channel(s). One for each elements in ``filter_groups``. Each element has to be either a noise power spectrum of shape ``(M//2+1,)`` for a one-channel group, or a noise covariance matrix (NCM) of shape ``(2, 2, M//2+1)`` for a two-channel group. default to None
+    :param nps: The NPS/NCM(s) of the channel(s). One for each elements in ``filter_groups``. Each element has to be either a noise power spectrum of shape ``(M//2+1,)`` for a one-channel group, or a noise covariance matrix (NCM) of shape ``(R, R, M//2+1)`` for a R-channel group. default to None
     :type nps: List[Union[vai.NPS, vai.NCM]], optional
     
     :param kwargs: Additional keyword arguments for :class:`cait.versatile.OptimumFiltering` (or :class:`cait.versatile.OptimumFiltering2D`). Most notably, you can set ``method='linear'`` for a linear convolution of event traces larger than the one dictated by ``sev``.
