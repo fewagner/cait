@@ -396,7 +396,7 @@ def _residual_of_chi2(residual_fft, grouped_channels, weighted_inverse_cov, chi2
     :type residual_fft: np.ndarray
     :param grouped_channels: Integer array that specifies which channels belong to which filter group. Has shape (G, S), where G is the number of filter groups, and S is the maximum size of a group. For a S-channel group, it contains all the channels. For a one-channel group, it contains the same channel S times.
     :type grouped_channels: np.ndarray
-    :param weighted_inverse_cov: The inverse noise covariance matrices, multiplied with the weight of each frequency bin (see 'make_residual_chi2'). Has to have shape (G, F, S, S). For one-channel groups, only the entry [0, 0] of each matrix is used.
+    :param weighted_inverse_cov: The inverse noise covariance matrices, multiplied with the weight of each frequency bin (see '_make_residual_chi2'). Has to have shape (G, F, S, S). For one-channel groups, only the entry [0, 0] of each matrix is used.
     :type weighted_inverse_cov: np.ndarray
  
     :return: The chi2 value of each filter group. Has shape (G,), or (L, G) for a batch of events.
@@ -464,7 +464,7 @@ def _chi2(event, pulse_heights, eval_pos, *, sev, sev_eval_pos, grouped_channels
     return chi2, chi2 / dof
  
  
-def make_residual_chi2(sev, sev_eval_pos, noise_models, filter_groups,
+def _make_residual_chi2(sev, sev_eval_pos, noise_models, filter_groups,
                        fit_time_per_group, dt_us):
     """
     Prepares and returns a function that calculates the chi2 of events, by setting everything that does not depend on the single event.
@@ -808,11 +808,6 @@ class OFPulseHeight(ScalarFncBaseclass):
             else:
                 raise ValueError(f"All entries in 'max_search' have to be integers, floats, or tuples. Got {type(ms)}.")
         
-        fit_time_per_group = np.asarray(
-            where[:, 0] != where[:, 1],
-            dtype=np.int64,
-        )
-        
         # The SEV has fixed length, i.e. we cannot use method="linear" for filtering it.
         # We therefore define a dummy function which does nothing UNLESS the method is 'linear',
         # in which case we pad the SEV before it's filtered.
@@ -880,7 +875,13 @@ class OFPulseHeight(ScalarFncBaseclass):
             if not dt_us:
                 raise TypeError("At least one of the elements of ``nps`` must have a ``dt_us`` attribute, i.e. it must be a NPS or NCM object!")
             
-            self._chi2 = make_residual_chi2(
+            # Array with 1 if the time was fitted, 0 if the evaluation occurred at fixed position
+            fit_time_per_group = np.asarray(
+                where[:, 0] != where[:, 1],
+                dtype=np.int64,
+            )
+
+            self._chi2 = _make_residual_chi2(
                 sev, sev_eval_pos, nps, filter_groups, fit_time_per_group, dt_us
             )
         
@@ -898,6 +899,7 @@ class OFPulseHeight(ScalarFncBaseclass):
         max_pos, eval_pos, max_ph, eval_ph, self._actual_where = self._search(self._filtered_event)
         rms, peak_rms = self._rms(self._filtered_event, eval_ph, eval_pos)
 
+        # Compute chi-squared if nps is passed, otherwise return arrays filled with -404
         if self._calc_chi2:
             chi2, chi2_red = self._chi2(
                 event,
