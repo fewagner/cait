@@ -2,6 +2,8 @@ import numpy as np
 import scipy as sp
 
 from ..functionbase import FncBaseClass
+from ....accelerators import get_gpu_np_sp, ensure_np
+
 
 class BoxCarSmoothing(FncBaseClass):
     """
@@ -32,6 +34,9 @@ class BoxCarSmoothing(FncBaseClass):
     def __init__(self, length: int = 50):
         self._length = length
 
+        global np, sp
+        np, sp = get_gpu_np_sp()
+
     def __call__(self, event):
         event = np.array(event)
 
@@ -56,7 +61,7 @@ class BoxCarSmoothing(FncBaseClass):
         if orig_shape is not None:
             self._smooth_event = self._smooth_event.reshape(*orig_shape[:-1], -1)
 
-        return self._smooth_event
+        return ensure_np(self._smooth_event)
     
     @property
     def batch_support(self):

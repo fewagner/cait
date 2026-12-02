@@ -1,11 +1,12 @@
 from typing import List, Union
 
 import numpy as np
-from scipy.integrate import trapezoid
+#from scipy.integrate import trapezoid
 
 from ..functionbase import ScalarFncBaseclass
 from ..processing.boxcarsmoothing import BoxCarSmoothing
 from .fitbaseline import FitBaseline
+from ....accelerators import get_gpu_np_sp, ensure_np
 
 
 class MainParameters(ScalarFncBaseclass):
@@ -99,6 +100,9 @@ class MainParameters(ScalarFncBaseclass):
             ):
         super().__init__()
 
+        global np, sp
+        np, sp = get_gpu_np_sp()
+
         if not isinstance(peak_loc, (tuple, list, np.ndarray, int, float)):
             raise ValueError("Argument peak_loc must be array-like, int, or "
                              f"float, got {type(peak_loc)}")
@@ -164,10 +168,10 @@ class MainParameters(ScalarFncBaseclass):
         # in samples (e.g. [V/sample]).
         _dt = self._dt_us / 1000 if self._dt_us is not None else 1
 
-        par, bl_rms = self._fitbaseline(event)
+        par, bl_rms = (np.asarray(x) for x in self._fitbaseline(event))
 
         bl_rms = bl_rms.reshape(event.shape[:-1])
-        bl_offset = self._fitbaseline.model(0, par).reshape(event.shape[:-1])
+        bl_offset = np.asarray(self._fitbaseline.model(0, par).reshape(event.shape[:-1]))
         # Since the baseline fit may be an arbitrary polynomial or an exponential,
         # approximate the slope using finite difference if a fit was used.
         if self._fitbaseline.model == 0:
@@ -188,7 +192,7 @@ class MainParameters(ScalarFncBaseclass):
 
         # After calculating the baseline parameters, we operate on the baseline-
         # subtracted event.
-        event -= self._fitbaseline.model(self._fitbaseline.xdata, par)
+        event -= np.asarray(self._fitbaseline.model(self._fitbaseline.xdata, par))
 
         # Calculate parameters which need to be calculated pre-smoothing
         # TODO: choose whether evmax is calculated from the entire trace, or if it
@@ -204,7 +208,7 @@ class MainParameters(ScalarFncBaseclass):
 
         # The rest of the parameters are calculated from the smoothed event
         # (unless the `length` kwarg is set to 1)
-        event = self._smoothing(event)
+        event = np.asarray(self._smoothing(event))
 
         # Pulse height is simply the maximum in the search interval
         if isinstance(self._peak_loc, int):
@@ -259,7 +263,7 @@ class MainParameters(ScalarFncBaseclass):
         dec = np.argmin(_dec_helper, axis=-1)
 
         # Integral may be useful in rejecting pileup.
-        integral = trapezoid(event, dx=_dt, axis=-1)
+        integral = np.trapezoid(event, dx=_dt, axis=-1)
         variance = np.var(event, axis=-1)
 
         # Done this way to be able to mask out the rise/decay times which
@@ -278,7 +282,7 @@ class MainParameters(ScalarFncBaseclass):
         rise_time_cat[rcond] = (rec - rsc)[rcond]
         decay_time_cat[dcond] = (dec - dsc)[dcond]
 
-        out = [
+        out = [ensure_np(x) for x in [
                 ph,
                 self._peak_pos * _dt,
                 self._os * _dt,
@@ -298,7 +302,7 @@ class MainParameters(ScalarFncBaseclass):
                 osc * _dt,
                 rise_time_cat * _dt,
                 decay_time_cat * _dt,
-                ]
+                ]]
 
         # Return values
         # This should fix batch issues...

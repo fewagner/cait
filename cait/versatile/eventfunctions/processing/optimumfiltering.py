@@ -2,6 +2,7 @@ import numpy as np
 import scipy as sp
 
 from ..functionbase import FncBaseClass
+from ....accelerators import get_gpu_np_sp, ensure_np
 
 
 def _sanitize_filter_shape(event, f):
@@ -66,6 +67,9 @@ class OptimumFiltering(FncBaseClass):
     def __init__(self, of: np.ndarray, method: str = "circular"):
         if method.lower() not in self._supported_methods:
             raise NotImplementedError(f"Method '{method}' is not supported. Choose either of {self._supported_methods}")
+
+        global np, sp
+        np, sp = get_gpu_np_sp()
         
         self._of = np.atleast_2d(of)
 
@@ -94,7 +98,7 @@ class OptimumFiltering(FncBaseClass):
         self._method = method.lower()
 
     def __call__(self, event):
-        return self._call_f(event)
+        return ensure_np(self._call_f(event))
 
     def _impl_multiply(self, event):
         in_shape = np.shape(event)
@@ -193,7 +197,7 @@ class OptimumFiltering2D(OptimumFiltering):
         super().__init__(of, **kwargs)
 
     def __call__(self, event):
-        return np.sum(np.atleast_2d(super().__call__(event)), axis=-2)
+        return ensure_np(np.sum(np.atleast_2d(super().__call__(event)), axis=-2))
 
     def preview(self, event) -> dict:
         filtered_event = self(event)

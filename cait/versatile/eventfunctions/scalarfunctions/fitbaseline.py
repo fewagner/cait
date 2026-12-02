@@ -5,12 +5,14 @@ import numpy as np
 from scipy.optimize import curve_fit
 
 from ..functionbase import ScalarFncBaseclass
+from ....accelerators import get_gpu_np_sp, ensure_np
 
 # We do not use scipy's parameter error estimation anyways so we can suppress this warning
 warnings.filterwarnings("ignore", "Covariance of the parameters could not be estimated")
 
 def exponential_decay(x, a, b, c):
     return a*np.exp(-b*x) + c
+
 
 class FitBaseline(ScalarFncBaseclass):
     """
@@ -59,6 +61,9 @@ class FitBaseline(ScalarFncBaseclass):
             raise NotImplementedError(f"Unrecognized baseline model '{model}'.")
         elif isinstance(model, int) and model < 0:
             raise NotImplementedError(f"Polynomial order '{model}' is not supported, only non-zero integers are.")
+
+        global np, sp
+        np, sp = get_gpu_np_sp()
 
         self._model = model
         self._where = where
@@ -171,7 +176,7 @@ class FitBaseline(ScalarFncBaseclass):
             self._fitpar = self._fitpar.reshape(*orig_shape[:-1], -1)
             self._rms = self._rms.reshape(*orig_shape[:-1], -1)
 
-        return self._fitpar, self._rms
+        return ensure_np(self._fitpar), ensure_np(self._rms)
 
     @property
     def batch_support(self):
@@ -194,38 +199,38 @@ class FitBaseline(ScalarFncBaseclass):
 
             if par.ndim > 1: # i.e. we have multiple channels
                 if orig_shape is None:
-                    return np.array([exponential_decay(x, *par[k]) for k in range(par.shape[0])])
+                    return ensure_np(np.array([exponential_decay(x, *par[k]) for k in range(par.shape[0])]))
                 else:
-                    return np.array([exponential_decay(x, *par[k]) for k in range(par.shape[0])]).reshape(
-                            *orig_shape[:-1], -1)
+                    return ensure_np(np.array([exponential_decay(x, *par[k]) for k in range(par.shape[0])]).reshape(
+                            *orig_shape[:-1], -1))
             else:
-                return exponential_decay(x, *par)
+                return ensure_np(exponential_decay(x, *par))
         elif self._model == "voltage_minimum":
             if par.ndim > 1: # i.e. we have multiple channels
                 if orig_shape is None:
-                    return np.array([np.ones_like(x)*par[k] for k in range(par.shape[0])])
+                    return ensure_np(np.array([np.ones_like(x)*par[k] for k in range(par.shape[0])]))
                 else:
-                    return np.array([np.ones_like(x)*par[k] for k in range(par.shape[0])]).reshape(
-                            *orig_shape[:-1], -1)
+                    return ensure_np(np.array([np.ones_like(x)*par[k] for k in range(par.shape[0])]).reshape(
+                            *orig_shape[:-1], -1))
             else:
-                return np.ones_like(x)*par
+                return ensure_np(np.ones_like(x)*par)
         else:
             if par.shape[-1] != self._model+1:
                 raise ValueError(f"{self._model+1} parameter(s) are required to fully describe this model.")
 
             if par.ndim > 1: # i.e. we have multiple channels
                 if orig_shape is None:
-                    return np.array(
+                    return ensure_np(np.array(
                         [np.sum(np.array([par[k][j]*x**j for j in range(self._model+1)]), axis=0) for k in range(par.shape[0])]
-                    )
+                    ))
                 else:
-                    return np.array(
+                    return ensure_np(np.array(
                         [np.sum(np.array([par[k][j]*x**j for j in range(self._model+1)]), axis=0) for k in range(par.shape[0])]
                     ).reshape(
-                            *orig_shape[:-1], -1)
+                            *orig_shape[:-1], -1))
 
             else:
-                return np.sum(np.array([par[k]*x**k for k in range(self._model+1)]), axis=0)
+                return ensure_np(np.sum(np.array([par[k]*x**k for k in range(self._model+1)]), axis=0))
 
     def preview(self, event):
         # Call function (this will set all class attributes to be accessed for plotting)

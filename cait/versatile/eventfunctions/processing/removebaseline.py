@@ -2,6 +2,8 @@ import numpy as np
 
 from ..functionbase import FncBaseClass
 from ..scalarfunctions.fitbaseline import FitBaseline
+from ....accelerators import get_gpu_np_sp, ensure_np
+
 
 class RemoveBaseline(FncBaseClass):
     """
@@ -30,6 +32,9 @@ class RemoveBaseline(FncBaseClass):
     .. image:: media/RemoveBaseline_preview.png
     """
     def __init__(self, fit_baseline: dict = {'model': 0, 'where': 1/8, 'xdata': None}):
+        global np, sp
+        np, sp = get_gpu_np_sp()
+
         self._fit_baseline = FitBaseline(**fit_baseline)
 
         if 'xdata' in fit_baseline.keys():
@@ -42,7 +47,7 @@ class RemoveBaseline(FncBaseClass):
         # ATTENTION: This is set only once! (we have to set it here because
         # previously we didn't know the length of 'event')
         if self._xdata is None: self._xdata = np.linspace(0, 1, np.array(event).shape[-1])
-        self._shifted_event = event - self._fit_baseline.model(self._xdata, par)
+        self._shifted_event = ensure_np(np.asarray(event)) - self._fit_baseline.model(self._xdata, par)
 
         return self._shifted_event
 
