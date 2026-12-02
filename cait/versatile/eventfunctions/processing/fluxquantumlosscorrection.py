@@ -191,8 +191,8 @@ class FluxQuantumLossCorrection(FncBaseClass):
                         event[ib, ic, idx1:] -= event[ib, ic, idx1] - event[ib, ic, idx0] - m * (idx1 - idx0)
 
                         # Update stored event information
-                        self._event_nobl[ib, ic] = event[ib, ic]
-                        self._corrected_event[ib, ic] = self._event_nobl[ib, ic]
+                        self._event_nobl[ib, ic] = event[ib, ic].copy()
+                        self._corrected_event[ib, ic] = self._event_nobl[ib, ic].copy()
                         mp[:, ib, ic] = self._mp(event[ib, ic])
                         mpd = {k:v for k, v in zip(self._mp.names(), mp)}
 
@@ -257,6 +257,7 @@ class FluxQuantumLossCorrection(FncBaseClass):
         if was_1d:
             return self._corrected_event[0, 0]
         elif orig_shape is not None:
+            self._event_nobl = self._event_nobl.reshape(orig_shape)
             self._corrected_event = self._corrected_event.reshape(orig_shape)
         return self._corrected_event
 
@@ -270,8 +271,7 @@ class FluxQuantumLossCorrection(FncBaseClass):
             d = {}
             ax = {}
             for ic in range(event.shape[0]):
-                print(self._event_nobl.shape, self._corrected_event.shape)
-                d[f"channel {ic} uncorrected"] = [t, self._event_nobl[0, ic]]
+                d[f"channel {ic} uncorrected"] = [t, self._event_nobl[ic]]
                 d[f"channel {ic} FQL-corrected"] = [t, self._corrected_event[ic]]
         else:
             d = {'Event': [t, self._event_nobl[0, 0]],
