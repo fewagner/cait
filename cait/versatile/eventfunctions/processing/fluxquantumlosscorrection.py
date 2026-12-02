@@ -5,6 +5,20 @@ import numpy as np
 from ..functionbase import FncBaseClass
 from ..scalarfunctions.mainparameters import MainParameters
 
+def _sanitize_inputs(arr1, arr2, name1, name2):
+    # Sanity check; the event should already have three dimensions (n_batches, n_channels, record_length)
+    assert arr2.ndim == 3
+
+    if isinstance(arr1, (int, float)):
+        arr1 = np.full(arr2.shape[1], arr1)
+
+    elif isinstance(arr1, list):
+        arr1 = np.array(arr1)
+        assert arr1.shape[0] == arr2.shape[1], f"Incorrect shape for {name1}; should be a float/int or an array with the same shape as the number of channels in the event.  Got {arr1.shape} for threshold, {arr2.shape[1]} for number of channels."
+
+    return arr1  # Now shape (n_channels)
+
+
 class FluxQuantumLossCorrection(FncBaseClass):
     """
     Correct event for flux quantum loss (FQL) and squid resets. Works for multiple channels at a time.
@@ -113,13 +127,13 @@ class FluxQuantumLossCorrection(FncBaseClass):
             orig_shape = event.shape
             event = event[None, ...]
 
-
-        if isinstance(self._thresh, (int, float)):
-            self._thresh = np.full(event.shape[:-1], self._thresh)
-        if isinstance(self._true_pulseheight, (int, float)):
-            self._true_pulseheight = np.full(event.shape[:-1], self._true_pulseheight)
-        if isinstance(self._fql_voltage, (int, float)):
-            self._fql_voltage = np.full(event.shape[:-1], self._fql_voltage)
+        # Check shapes for threshold, true_pulseheight, and fql_voltage
+        if not isinstance(self._thresh, np.ndarray) or self._thresh.shape != event.shape[1]:
+            self._thresh = _sanitize_inputs(self._thresh, event, "threshold", "event")
+        if not isinstance(self._true_pulseheight, np.ndarray) or self._true_pulseheight.shape != event.shape[1]:
+            self._true_pulseheight = _sanitize_inputs(self._true_pulseheight, event, "true_pulseheight", "event")
+        if not isinstance(self._fql_voltage, np.ndarray) or self._fql_voltage.shape != event.shape[1]:
+            self._fql_voltage = _sanitize_inputs(self._fql_voltage, event, "fql_voltage", "event")
 
         if isinstance(self._loc, str):
             # Make sure there is one for each channel
@@ -224,18 +238,18 @@ class FluxQuantumLossCorrection(FncBaseClass):
                     if self._true_pulseheight is None:
                         raise ValueError('True pulse height needs to be provided for the fqlc method "true_ph".')
 
-                    self._flux_loss[ib, ic] = self._true_pulseheight[ib, ic] - self._ph[ib, ic]
+                    self._flux_loss[ib, ic] = self._true_pulseheight[ic] - self._ph[ib, ic]
 
                 else:
                     raise ValueError('Choose fqlc method from "mmd" (minimum-minimum difference), "slope" or "true_ph".')
 
                 if self._fql_voltage is not None: # FQL voltage is known and provided -> correct only for integer multiples
-                    self._flux_loss[ib, ic] = self._fql_voltage[ib, ic] * np.ceil((self._flux_loss[ib, ic] - self._thresh[ib, ic])/self._fql_voltage[ib, ic])
+                    self._flux_loss[ib, ic] = self._fql_voltage[ic] * np.ceil((self._flux_loss[ib, ic] - self._thresh[ic])/self._fql_voltage[ic])
 
                 if self._return_shift_value:
                     return self._flux_loss[ib, ic]
 
-                if self._flux_loss[ib, ic] >= self._thresh[ib, ic]: # only correct actual fql, not baseline drifts or the like
+                if self._flux_loss[ib, ic] >= self._thresh[ic]: # only correct actual fql, not baseline drifts or the like
                     _mp = MainParameters(bcs={'length': 1}, fbl=dict(model=0, where=1/8))(event[ib, ic]) # recalculate onset without smoothing to be more precise
                     self._t0[ib, ic] = int(_mp[locs[ic]])
                     self._corrected_event[ib, ic, int(self._t0[ib, ic])+1:] += self._flux_loss[ib, ic]
