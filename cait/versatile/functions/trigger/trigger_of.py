@@ -6,6 +6,7 @@ import scipy as sp
 from numpy.typing import ArrayLike
 
 from .triggerbase import trigger_base
+from ....accelerators import get_gpu_np_sp, get_use_gpu, ensure_np
 
 ####################################################
 ### FUNCTIONS IN THIS FILE HAVE NO TESTCASES YET ###
@@ -30,6 +31,8 @@ def filter_chunk(data: np.ndarray, of: np.ndarray, record_length: int, pad: bool
     """
     # The scipy function 'oaconvolve' does NOT assume the response function to be in wrap-around order.
     # Therefore, we have to shift it such that the maximum position is again at 1/4 of the record window
+    data = np.asarray(data)
+    of = np.asarray(of)
     if pad:
         # I'm not entirely convinced that this is the correct way to do the padding. I think it should rather be rolled with -record_length//4, or rather identically to the phase multiplication below. However, if we roll and pad like this, we get results compatible with CAT.
         # Note that the filter normalization changes after padding (which in my mind makes no sense; hence, I think it is not fully correct). It does not change for roll(..., -record_length//4) but then the output doesn't look as nice. The filter normalization also changes in CAT. 
@@ -46,11 +49,11 @@ def filter_chunk(data: np.ndarray, of: np.ndarray, record_length: int, pad: bool
         phase = np.exp(1j * record_length/4 * omega)
         f = np.fft.irfft(of*phase)
 
-    return sp.signal.oaconvolve(
+    return ensure_np(sp.signal.oaconvolve(
         f, 
         data, 
         mode="valid",
-    )[record_length - record_length//4 + 1: -record_length//4]
+    )[record_length - record_length//4 + 1: -record_length//4])
 
 
 def filter_chunk_2d(data: np.ndarray, of: np.ndarray, record_length: int):
@@ -69,17 +72,19 @@ def filter_chunk_2d(data: np.ndarray, of: np.ndarray, record_length: int):
     """
     # The scipy function 'oaconvolve' does NOT assume the response function to be in wrap-around order.
     # Therefore, we have to shift it such that the maximum position is again at 1/4 of the record window
+    data = np.asarray(data)
+    of = np.asarray(of)
     omega = 2 * np.pi * np.fft.rfftfreq(record_length)
     phase = np.exp(1j * record_length/4 * omega)
-    return np.sum(
+
+    return ensure_np(np.sum(
         np.atleast_2d(
             sp.signal.oaconvolve(
                 np.fft.irfft(of*phase[None, ...]), data, mode="valid"
             )
         ),
         axis=0,
-    )[record_length - record_length//4 + 1: -record_length//4]
-
+    )[record_length - record_length//4 + 1: -record_length//4])
 
 def trigger_of(
     stream: ArrayLike,
@@ -134,6 +139,9 @@ def trigger_of(
         # Plot trigger amplitude spectrum
         vai.Histogram(amplitudes)
     """
+    global np, sp
+    np, sp = get_gpu_np_sp()
+
     # size of record window (as determined by the size of the filter)
     record_length = 2 * (of.shape[-1] - 1)
 
@@ -184,6 +192,9 @@ def trigger_of2d(
     :return: Tuple of trigger indices and trigger heights.
     :rtype: Tuple[List[int], List[float]]
     """
+    global np, sp
+    np, sp = get_gpu_np_sp()
+
     # size of record window (as determined by the size of the filter)
     record_length = 2 * (of.shape[-1] - 1)
 
