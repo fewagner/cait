@@ -4,6 +4,8 @@ from functools import partial
 import numba
 import numpy as np
 
+import cait.versatile as vai
+
 from ..functionbase import ScalarFncBaseclass
 from ..processing.optimumfiltering import OptimumFiltering, OptimumFiltering2D
 from ..processing.removebaseline import RemoveBaseline
@@ -263,7 +265,7 @@ def _inverse(noise_model, norm):
 
     :param noise_model: The noise model (in V²/Hz) of the filter group. Either a noise power spectrum (NPS) of shape ``(F,)`` for a one-channel group, or a noise covariance matrix (NCM) of shape ``(R, R, F)`` for a R-channel group. 
     :type noise_model: np.ndarray
-    :param norm: Factor to convert the NPS (in V²/Hz) into the squared Fourier coefficients of the noise. It is ``M/(2*dt)``, where ``dt`` is the time between two samples in seconds.
+    :param norm: Factor to convert the NPS (in V²/Hz) into the squared Fourier coefficients of the noise. It is ``M/(2*dt)``, where ``dt`` is the time between two consecutive samples in seconds.
     :type norm: float
  
     :return: The inverted NPS/NCM. Has shape ``(F, R, R)``.
@@ -280,7 +282,9 @@ def _inverse(noise_model, norm):
     return inverse_cov
  
 def _pad_stack(matrices):
-    """Stack per-group matrices of shape (F, R, R) into (n_groups, F, S, S), zero-padded to S = maximum group size."""
+    """
+    Stack per-group matrices of shape (F, R, R) into (n_groups, F, S, S), zero-padded to S = maximum group size.
+    """
     max_size = max(inv.shape[-1] for inv in matrices)
     out = np.zeros((len(matrices), matrices[0].shape[0], max_size, max_size), dtype=np.complex128)
     for k, inv in enumerate(matrices):
@@ -288,12 +292,17 @@ def _pad_stack(matrices):
         out[k, :, :size, :size] = inv
     return out
 
-def _pad_channels(groups, max_size):
-    """Pad each group's channel list to max_size, shape (n_groups, max_size).
+def _pad_channels(groups):
+    """
+    Pad each group's channel list to the largest group size, shape (n_groups, max_size).
 
     Padded slots repeat the group's first channel (any valid index works,
     since the matching rows/columns of the inverse covariance are zero).
+
+    e.g. for groups = [(0, 1), 2], _pad_channels(groups) returns [(0, 1), (2, 2)]
+    
     """
+    max_size = max(len(g) for g in groups)
     out = np.empty((len(groups), max_size), dtype=np.int64)
     for k, channels in enumerate(groups):
         out[k, :len(channels)] = channels
@@ -333,7 +342,7 @@ def _time_domain_residual(event, sev, pulse_heights, eval_pos, sev_eval_pos, gro
     :type eval_pos: np.ndarray
     :param sev_eval_pos: The evaluation position of the SEV for each filter group, shape (G,).
     :type sev_eval_pos: np.ndarray
-    :param grouped_channels: The channels of each filter group, shape (G, S). A one-channel group lists its channel S times, where is is the maximum group size.
+    :param grouped_channels: The channels of each filter group, shape (G, S). A one-channel group lists its channel S times, where S is the maximum group size.
     :type grouped_channels: np.ndarray
  
     :return: The residual. Has shape (N, M), or (L, N, M) for a batch of events.
@@ -348,8 +357,8 @@ def _time_domain_residual(event, sev, pulse_heights, eval_pos, sev_eval_pos, gro
         shift = eval_pos[group] - sev_eval_pos[group]
         for slot in range(grouped_channels.shape[-1]):
             channel = grouped_channels[group, slot]
-            if slot == 1 and channel == grouped_channels[group, 0]:
-                continue                                  # 1-ch group: don't process the second fictitious channel
+            if slot > 0 and channel == grouped_channels[group, 0]:
+                continue    # padded slot, skip evaluation
             if extra_samples == 0:
                 # Shift the event circularly: shifted_event[i] = shifted_event[(i + shift)]
                 event_index = shift
@@ -364,7 +373,7 @@ def _time_domain_residual(event, sev, pulse_heights, eval_pos, sev_eval_pos, gro
                 start = n_samples + shift
                 if start < 0 or start + n_samples > event.shape[-1]:
                     for i in range(n_samples):
-                        residual[channel, i] = np.nan     # window is not inside the event
+                        residual[channel, i] = np.nan   # window is not inside the event
                 else:
                     for i in range(n_samples):
                         residual[channel, i] = (event[channel, start + i]
@@ -465,7 +474,7 @@ def _chi2(event, pulse_heights, eval_pos, *, sev, sev_eval_pos, grouped_channels
  
  
 def _make_residual_chi2(sev, sev_eval_pos, noise_models, filter_groups,
-                       fit_time_per_group, dt_us):
+                       fit_time_per_group):
     """
     Prepares and returns a function that calculates the chi2 of events, by setting everything that does not depend on the single event.
  
@@ -475,25 +484,29 @@ def _make_residual_chi2(sev, sev_eval_pos, noise_models, filter_groups,
     :type sev_eval_pos: np.ndarray
     :param noise_models: The noise models in V²/Hz. Has to be a list with one entry for each filter group: a noise power spectrum (NPS) of shape (M//2+1,) for a one-channel group, or a noise covariance matrix (NCM) of shape (R, R, M//2+1) for a R-channel group.
     :type noise_models: List[np.ndarray]
-    :param filter_groups: The filter groups, i.e. a list of integers (one-channel groups) and tuples of two integers (two-channel groups). See :class:`OFPulseHeight`.
+    :param filter_groups: The filter groups, i.e. a list of integers (one-channel groups) and tuples of integers (multi-channel groups). See :class:`OFPulseHeight`.
     :type filter_groups: List[Union[int, Tuple[int]]]
     :param fit_time_per_group: Integer array with one entry for each filter group. It is 1 if the pulse position of the group was found with a maximum search, and 0 if the filtered trace was evaluated at a fixed sample. Has to have shape (G,).
     :type fit_time_per_group: np.ndarray
-    :param dt_us: The microsecond timebase of the recording.
-    :type dt_us: float
  
     :return: A function ``f(event, pulse_heights, eval_pos)`` that returns the tuple (chi2, reduced chi2) of all filter groups. See '_chi2' for the arguments.
     :rtype: Callable
     """
     sev = np.atleast_2d(sev).astype(np.float64)
     n_samples = sev.shape[-1]
+
+    dt_us = noise_models[0].dt_us
  
     # Compute NPS normalization
     norm = n_samples / (2 * dt_us * 1e-6)
 
     # Convert filter_groups to a list of tuples
-    groups = [(group,) if isinstance(group, (int, np.integer)) else tuple(group)
-          for group in filter_groups]
+    groups = [
+        (group,)
+        if isinstance(group, (int))
+        else tuple(group)
+        for group in filter_groups
+    ]
     # Invert the noise covariance matrices
     inverses = [_inverse(nm, norm) for nm in noise_models]
 
@@ -508,7 +521,7 @@ def _make_residual_chi2(sev, sev_eval_pos, noise_models, filter_groups,
     #Pad and stack the inverse NCMs to have shape (n_groups, n_freqs, max_g_size, max_g_size)
     inverse_cov = _pad_stack(inverses)
     # Pad channels so that each tuple has the same length
-    grouped_channels = _pad_channels(groups, inverse_cov.shape[-1])
+    grouped_channels = _pad_channels(groups)
 
     #Weigh the COV matrices: each complex bin has weight 2 (rfft only gives half spectrum), except the last bin (Nyquist)
     w = np.full(inverse_cov.shape[1], 2.0)
@@ -725,11 +738,21 @@ class OFPulseHeight(ScalarFncBaseclass):
             if i < 0 or i >= self._n_channels:
                 raise ValueError(f"Values in 'filter_groups' have to specify valid channel indices. Got index {i} but number of channels is {self._n_channels}.")
 
-        if self._calc_chi2 and str(kwargs.get("method", "")).lower() == "linear_pad":
-            raise NotImplementedError("Chi-squared calculation is not implemented for `method='linear_pad'`.")
-
         self._filter_groups = filter_groups
         self._n_filters = len(filter_groups)
+
+        if self._calc_chi2:
+            if str(kwargs.get("method", "")).lower() == "linear_pad":
+                raise NotImplementedError("Chi-squared calculation is not implemented for `method='linear_pad'`.")
+            if len(nps) != self._n_filters:
+                raise ValueError(
+                    "There must be one NPS/NCM per filter group. "
+                    f"Got {len(nps)} 'nps' elements and "
+                    f"{self._n_filters} filter groups."
+                )
+            for n in nps:
+                if not isinstance(n, (vai.NPS, vai.NCM)):
+                    raise TypeError("Each element of ``nps`` must be a NPS or NCM object!")
 
         # If max_search and relative_to aren't given as lists, the input is used for all channels.
         if not isinstance(max_search, list):
@@ -859,32 +882,16 @@ class OFPulseHeight(ScalarFncBaseclass):
         _, sev_eval_pos, *_ = self._search(sev_filtered)
         
         self._rms = lambda event, phs, eval_pos: _rms(event, eval_pos, sev_filtered, phs, sev_eval_pos, peak_rms_width)
-
+        
         if self._calc_chi2:
-            if len(nps) != self._n_filters:
-                raise ValueError(
-                    "There must be one NPS/NCM per filter group. "
-                    f"Got {len(nps)} 'nps' elements and "
-                    f"{self._n_filters} filter groups."
-                )
-
-            dt_us = next(
-                (m.dt_us for m in nps if getattr(m, "dt_us", None) is not None), None
-            )
-
-            if not dt_us:
-                raise TypeError("At least one of the elements of ``nps`` must have a ``dt_us`` attribute, i.e. it must be a NPS or NCM object!")
-            
             # Array with 1 if the time was fitted, 0 if the evaluation occurred at fixed position
             fit_time_per_group = np.asarray(
                 where[:, 0] != where[:, 1],
                 dtype=np.int64,
             )
-
             self._chi2 = _make_residual_chi2(
-                sev, sev_eval_pos, nps, filter_groups, fit_time_per_group, dt_us
+                sev, sev_eval_pos, nps, filter_groups, fit_time_per_group
             )
-        
     
     def __call__(self, event):
         if self._n_channels == 1:
