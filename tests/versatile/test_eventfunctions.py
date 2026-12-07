@@ -189,6 +189,15 @@ def test_shape_indicator_preview_state():
     assert np.isfinite(f(valid))
     assert np.isnan(f(invalid))
 
+def test_shape_indicator_sev():
+    # The SEV itself (at any amplitude) is fitted perfectly by the filtered template,
+    # so its SI is deterministic: zero.
+    f = ShapeIndicator(of=mock.of[0], sev=mock.sev[0], nps=mock.nps[0])
+    sev = np.array(mock.sev[0])
+
+    for scale in (0.5, 1, 3):
+        assert np.isclose(f(scale*sev), 0, atol=1e-12)
+
 def test_shape_indicator_shape_sensitivity():
     f = ShapeIndicator(of=mock.of[0], sev=mock.sev[0], nps=mock.nps[0])
     sev = np.array(mock.sev[0])
