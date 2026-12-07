@@ -61,7 +61,7 @@ class SimulateMixin(object):
         :type thresholds: Union[float, List[float]]
         :param sev: The standard event to superimpose onto the stream (after it was scaled by ``sim_phs``). Has to have as many rows as there are trigger and passive channels. Cannot be set together with ``sev_fitpars``.
         :type sev: np.ndarray, optional
-        :param sev_fitpars: The pulse shape fit parameters of the standard event to be superimposed onto the stream (after it was scaled by ``sim_phs``). The remaining parameters correspond to those of :func:`cait.fit.pulse_template`. Note that the time constants have to be given in milliseconds. Pulse shape parameters both of the 'traditional' 2-component model are supported as well as the n-component extension. Has to have as many rows as there are trigger and passive channels. The number of parameters may differ between channels (e.g. a 6-parameter 2-component model on one channel and an 8-parameter 3-component model on another); in that case the input is kept as a list of per-channel parameter arrays instead of a rectangular array. Cannot be set together with ``sev``.
+        :param sev_fitpars: The pulse shape fit parameters (cf. :func:`cait.fit.pulse_template`) of the standard event to be superimposed onto the stream. Has to have as many rows as there are trigger and passive channels. The number of parameters can be different, i.e. you can mix 2-component and 3-component models, for example. Cannot be set together with ``sev``.
         :type sev_fitpars: List[List[float]], optional
         :param shift_samples: An array of shift values (in samples) by which the ``sev`` or ``sev_fitpars`` should be offset from ``sim_ts`` before superimposing onto the stream chunks. This can be used to simulate slight onset variations between different channels. In such a case one would probably want to set all offsets for the first channel to zero and only vary the values for the remaining channels. Has to have as many rows as there are trigger and passive channels. Defaults to None, i.e. no shifts are applied and all simulated pulses are aligned such that the first trigger channel's SEV maximum sits on ``sim_ts``.
         :type shift_samples: List[List[int]], optional
@@ -229,31 +229,23 @@ class SimulateMixin(object):
         if np.sum([x is None for x in [sev, sev_fitpars]]) != 1:
             raise ValueError(f"You have to specify EITHER a sev or its fit parameters. At least one. Not both.")
 
-        # Save a variable to later check whether we are using
-        # a SEV (array) or fit parameters of the pulse shape model
-        using_fit = sev_fitpars is not None
-        sev_or_pars = sev_fitpars if using_fit else sev
+        sev_or_pars = sev_fitpars if sev_fitpars is not None else sev
 
         # Want 1d timestamps but 2d pulse heights, sev, and of
         sim_ts = np.array(sim_ts).flatten()
 
         sim_phs, of = np.atleast_2d(sim_phs), np.atleast_2d(of)
 
-        if using_fit:
+        if sev_fitpars is not None:
             # Channels may use pulse shape models with different numbers of
             # parameters (e.g. a 6-parameter 2-component model on one channel
             # and an 8-parameter 3-component model on the other). Such input is
-            # ragged and cannot be stored in a rectangular array, so we only
-            # build one when all channels agree and otherwise keep a list of
-            # per-channel 1d parameter arrays.
+            # ragged and cannot be stored in a rectangular array, so we always
+            # keep a list of per-channel 1d parameter arrays.
             if np.ndim(sev_or_pars[0]) == 0:  # single channel given as flat list
                 sev_or_pars = [sev_or_pars]
             sev_or_pars = [np.asarray(p, dtype=float).ravel() for p in sev_or_pars]
-            ragged_fitpars = len({p.size for p in sev_or_pars}) > 1
-            if not ragged_fitpars:
-                sev_or_pars = np.array(sev_or_pars)
         else:
-            ragged_fitpars = False
             sev_or_pars = np.atleast_2d(sev_or_pars)
 
         # Needed for 2d-of support ... 
@@ -333,18 +325,15 @@ class SimulateMixin(object):
         _compensate_t = (np.arange(rl) - rl/4)*stream.dt_us/1000
         
         # PREPARING SEV TO BE USED IN PULSE_SIM_ITERATOR
-        if using_fit:
+        if sev_fitpars is not None:
             # We place the pulse in the (extended) record window as
             # defined by 'record_placement'.
             # The time=0 of the fitpars is adjusted to fall onto
             # pulse_sim_index
             # The (extended) iterator's time array is used to 
             # evaluate the fitpars.
-            # (Kept as a list of per-channel parameter arrays if the models
-            # have different numbers of parameters.)
+            # (Kept as a list of per-channel parameter arrays.)
             used_pars = [np.copy(p) for p in sev_or_pars[:n_trig_ch]]
-            if not ragged_fitpars:
-                used_pars = np.atleast_2d(used_pars)
             of_trigger = [np.squeeze(x) for x in np.split(of, np.cumsum(of_lens), axis=0)[:-1]]
             
             pulse_sim_index = record_placement * rl + np.argmax(
@@ -417,7 +406,7 @@ class SimulateMixin(object):
         # (Q: would it make more sense to use the filter max position
         # here? I doubt that it will make any difference)
         # This index is the same irrespective of the added shifts.
-        if using_fit:
+        if sev_fitpars is not None:
             _target_inds = [
                 np.argmax(pulse_template(chunk_iterator.t, *p)) 
                 for p in used_pars
@@ -595,9 +584,8 @@ class SimulateMixin(object):
             ),
             # PulseSimIterator handles sev/sev_fitpars
             sev=sev,
-            # Use the sanitized parameters (possibly a list of per-channel
-            # arrays if the models have different numbers of parameters).
-            sev_fitpars=sev_or_pars if using_fit else None,
+            # Use the sanitized parameters (a list of per-channel arrays).
+            sev_fitpars=sev_or_pars if sev_fitpars is not None else None,
             pulse_heights=sim_phs[..., event_flag],
             shift_samples=mod_shift_samples[..., event_flag],
             # PulseSimIterator handles remaining sub-sample shifts
