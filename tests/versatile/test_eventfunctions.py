@@ -5,9 +5,9 @@ import pytest
 import scipy as sp
 
 from cait.versatile import (BoxCarSmoothing, CalcMP, Downsample, FitBaseline,
-                            MainParameters, MockData, NPeaks, OFPulseHeight,
-                            OptimumFiltering, Preview, RemoveBaseline,
-                            SaturationTime, TemplateFit, TemplateFit_FQLC,
+                            MainParameters, MockData, NPS, NPeaks, OF, OFPulseHeight,
+                            OptimumFiltering, Preview, RemoveBaseline, SEV,
+                            SaturationTime, ShapeIndicator, TemplateFit, TemplateFit_FQLC,
                             TemplateFitCorrelated, TriggerSurvival,
                             TukeyWindow, apply, trigger_of, trigger_zscore)
 from cait.versatile.iterators import PulseSimIterator
@@ -41,6 +41,7 @@ mp_float = MainParameters(peak_loc=1/4)
             TemplateFit_FQLC,
             TemplateFit,
             SaturationTime,
+            ShapeIndicator,
             OFPulseHeight,
             NPeaks,
             MainParameters,
@@ -139,3 +140,94 @@ def test_trigger_survival():
 
     assert all(x.shape==y.shape for x,y in zip(out1, out2))
     assert all(x.shape==y.shape for x,y in zip(out3, out4))
+
+def test_shape_indicator():
+    # The timebase is taken from the objects
+    f = ShapeIndicator(of=mock.of[0], sev=mock.sev[0], nps=mock.nps[0])
+    # Same arrays, but declared with a doubled timebase: the sampling frequency
+    # halves, so the NPS conversion (N = PSD * fs / (2 M)) halves the noise power
+    # per bin and therefore the noise variance sigma_L^2. The SI is inversely
+    # proportional to sigma_L^2, so it must double. This checks that the SI uses
+    # the timebase of the objects.
+    dt2 = 2*mock.dt_us
+    f_dt2 = ShapeIndicator(
+        of=OF(np.array(mock.of[0]), dt_us=dt2),
+        sev=SEV(np.array(mock.sev[0]), dt_us=dt2),
+        nps=NPS(np.array(mock.nps[0]), dt_us=dt2),
+    )
+
+    it = it1[0].with_processing(rmbl)
+    out1 = np.array(apply(f, it))
+    out2 = np.array(apply(f, it2[0].with_processing(rmbl)))
+    out3 = np.array(apply(f, it3[0].with_processing(rmbl)))
+
+    assert out1.shape == (N_EVENTS,)
+    assert np.all(np.isfinite(out1))
+    assert np.all(out1 > 0)
+
+    # Result does not depend on the batch size
+    assert np.allclose(out1, out2)
+    assert np.allclose(out1, out3)
+
+    assert np.allclose(apply(f_dt2, it), 2*out1)
+
+    Preview(it, f, backend="plotly")
+
+def test_shape_indicator_preview_state():
+    sev = np.array(mock.sev[0])
+    f = ShapeIndicator(of=mock.of[0], sev=mock.sev[0], nps=mock.nps[0])
+
+    valid = 0.5*sev
+    invalid = np.concatenate([np.zeros(RECORD_LENGTH - 10), np.ones(10)])
+
+    # The preview of an invalid event does not show the fit of the previous event ...
+    assert np.isfinite(f.preview(valid)["line"]["best-fit template"][1]).any()
+    assert np.isnan(f.preview(invalid)["line"]["best-fit template"][1]).all()
+
+    # ... and the SI of a call does not depend on the previous event
+    assert np.isnan(f(invalid))
+    assert np.isfinite(f(valid))
+    assert np.isnan(f(invalid))
+
+def test_shape_indicator_shape_sensitivity():
+    f = ShapeIndicator(of=mock.of[0], sev=mock.sev[0], nps=mock.nps[0])
+    sev = np.array(mock.sev[0])
+
+    # An event that has exactly the shape of the standard event is fitted
+    # perfectly, a spike on top of it is not.
+    event = 0.5*sev
+    spiky = event.copy()
+    spiky[RECORD_LENGTH//4 + 400] += 3*sev.max()
+
+    assert f(event) < f(spiky)
+
+    # Fit window outside of the record window
+    assert np.isnan(f(np.concatenate([np.zeros(RECORD_LENGTH - 10), np.ones(10)])))
+
+def test_shape_indicator_errors():
+    sev, of, nps = mock.sev[0], mock.of[0], mock.nps[0]
+
+    # Plain arrays instead of OF, SEV and NPS objects
+    with pytest.raises(TypeError):
+        ShapeIndicator(of=np.array(of), sev=sev, nps=nps)
+    with pytest.raises(TypeError):
+        ShapeIndicator(of=of, sev=np.array(sev), nps=nps)
+    with pytest.raises(TypeError):
+        ShapeIndicator(of=of, sev=sev, nps=np.array(nps))
+
+    # Timebases that do not match
+    with pytest.raises(ValueError):
+        ShapeIndicator(of=of, sev=sev, nps=NPS(np.array(nps), dt_us=2*mock.dt_us))
+
+    # Shapes that do not match
+    with pytest.raises(ValueError):
+        ShapeIndicator(of=of, sev=sev[:-2], nps=nps)
+    with pytest.raises(ValueError):
+        ShapeIndicator(of=OF(np.array(of)[:-1], dt_us=mock.dt_us), sev=sev, nps=nps)
+
+    # Several channels at once are not supported
+    with pytest.raises(ValueError):
+        ShapeIndicator(of=mock.of, sev=mock.sev, nps=mock.nps)
+    f = ShapeIndicator(of=of, sev=sev, nps=nps)
+    with pytest.raises(ValueError):
+        f(np.zeros((2, RECORD_LENGTH)))

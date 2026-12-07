@@ -574,3 +574,127 @@ def test_apply_ofilter_pulse_sim(tempdir_fnc):
         on_stream=True,
         tag="on_stream",
     )
+
+# Test dh.calc_shape_indicator
+@pytest.mark.parametrize("tag,batch_size", [("", 10), ("test1", 13)])
+def test_calc_shape_indicator_single_ch(tempdir_fnc, tag, batch_size):
+    dh = create_dh(
+        tempdir_fnc.name,
+        name="dh1",
+        record_length=record_length,
+        sample_frequency=s.sample_frequency,
+        n_ch=1,
+    )
+    dh.trigger_zscore(
+        s,
+        trigger_channels=["Ch0"],
+        testpulse_channels=["TP0"],
+    )
+    n_ev = len(dh.get_event_iterator("events"))
+
+    dh.calc_shape_indicator(
+        "events",
+        of=of[0],
+        sev=sev[0],
+        nps=md.nps[0],
+        tag=tag,
+        batch_size=batch_size,
+        with_processing=vai.RemoveBaseline(),
+    )
+    ds = f"shape_indicator-{tag}" if tag else "shape_indicator"
+    out = dh[f"events/{ds}"]
+    assert out.shape == (1, n_ev)
+
+    # Same result as the event function applied directly
+    f = vai.ShapeIndicator(of=of[0], sev=sev[0], nps=md.nps[0])
+    expected = np.array(
+        vai.apply(
+            f,
+            dh.get_event_iterator("events")[0].with_processing(vai.RemoveBaseline()),
+        )
+    )
+    assert np.allclose(out[0], expected, equal_nan=True)
+
+    # Objects with a timebase that differs from the one of the DataHandler are rejected
+    with pytest.raises(ValueError):
+        dh.calc_shape_indicator(
+            "events",
+            of=of[0],
+            sev=sev[0],
+            nps=vai.NPS(np.array(md.nps[0]), dt_us=2*dh.dt_us),
+        )
+
+    # So are plain arrays
+    with pytest.raises(TypeError):
+        dh.calc_shape_indicator("events", of=np.array(of[0]), sev=sev[0], nps=md.nps[0])
+
+# Test dh.calc_shape_indicator
+def test_calc_shape_indicator_double_ch(tempdir_fnc):
+    dh = create_dh(
+        tempdir_fnc.name,
+        name="dh1",
+        record_length=record_length,
+        sample_frequency=s.sample_frequency,
+        n_ch=2,
+    )
+    dh.trigger_zscore(
+        s,
+        trigger_channels=["Ch0"],
+        passive_channels=["Ch1"],
+        testpulse_channels=["TP0", "TP1"],
+    )
+    n_ev = len(dh.get_event_iterator("events"))
+
+    # Both channels
+    dh.calc_shape_indicator(
+        "events",
+        of=[of[0], of[1]],
+        sev=[sev[0], sev[1]],
+        nps=[md.nps[0], md.nps[1]],
+        with_processing=vai.RemoveBaseline(),
+    )
+    assert dh["events/shape_indicator"].shape == (2, n_ev)
+    assert not np.allclose(dh["events/shape_indicator"], -404)
+
+    # Multi-channel objects give the same result as lists of single-channel objects
+    dh.calc_shape_indicator(
+        "events",
+        of=of,
+        sev=sev,
+        nps=md.nps,
+        tag="multi",
+        with_processing=vai.RemoveBaseline(),
+    )
+    assert np.allclose(
+        dh["events/shape_indicator-multi"], dh["events/shape_indicator"], equal_nan=True
+    )
+
+    # Channel 0 only
+    dh.calc_shape_indicator(
+        "events",
+        of=of[0],
+        sev=sev[0],
+        nps=md.nps[0],
+        tag="single0",
+        only_channels=0,
+        with_processing=vai.RemoveBaseline(),
+    )
+    out = dh["events/shape_indicator-single0"]
+    assert out.shape == (2, n_ev)
+    assert np.allclose(out[1], -404)
+    assert np.allclose(out[0], dh["events/shape_indicator"][0], equal_nan=True)
+
+    # Channel 1 only
+    dh.calc_shape_indicator(
+        "events",
+        of=of[1],
+        sev=sev[1],
+        nps=md.nps[1],
+        tag="single1",
+        only_channels=1,
+        with_processing=vai.RemoveBaseline(),
+    )
+    out = dh["events/shape_indicator-single1"]
+    assert out.shape == (2, n_ev)
+    assert np.allclose(out[0], -404)
+    assert np.allclose(out[1], dh["events/shape_indicator"][1], equal_nan=True)

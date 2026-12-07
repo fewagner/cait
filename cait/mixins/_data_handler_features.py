@@ -27,6 +27,17 @@ from ..trigger._peakdet import get_triggers
 def _calc_mp_helper(event, down, max_bounds):
     return calc_main_parameters(event, down, max_bounds).getArray()
 
+# convenience function used in calc_shape_indicator
+def _split_channels(obj, cls, name: str) -> list:
+    """Split a (multi-channel) analysis object, or a list of them, into single-channel objects."""
+    objs = list(obj) if isinstance(obj, (list, tuple)) else [obj]
+    out = []
+    for o in objs:
+        if not isinstance(o, cls):
+            raise TypeError(f"Input argument '{name}' has to be a {cls.__name__} object (or a list of them). Got {type(o).__name__}.")
+        out += [o] if o.ndim == 1 else [o[i] for i in range(o.shape[0])]
+    return out
+
 # convenience function used in apply_of
 @deprecated(deprecated_in='1.3.0', removed_in="2.0.0", details="Helper functions for dh.apply_of will be removed together with dh.apply_of")
 def _apply_of_helper(events, 
@@ -852,9 +863,9 @@ class FeaturesMixin(object):
     def calc_shape_indicator(
             self,
             group: str,
-            of: np.ndarray,
-            sev: np.ndarray,
-            nps: np.ndarray,
+            of: "Union[vai.OF, List[vai.OF]]",
+            sev: "Union[vai.SEV, List[vai.SEV]]",
+            nps: "Union[vai.NPS, List[vai.NPS]]",
             *,
             only_channels: Union[int, List[int]] = None,
             window: bool = False,
@@ -862,7 +873,6 @@ class FeaturesMixin(object):
             tag: str = "",
             batch_size: int = 100,
             preview: bool = False,
-            dt_us: int = None,
     ):
         """
         Calculate the Shape Indicator (SI) of the events in a group.
@@ -871,12 +881,12 @@ class FeaturesMixin(object):
 
         :param group: The DataHandler group with the events for which the SI should be calculated. The result is saved to this group, too.
         :type group: str
-        :param of: The optimum filter(s) to use. One for each selected channel, i.e. has shape ``(N, M//2+1)`` where ``N`` is the number of channels and ``M`` is the record length.
-        :type of: np.ndarray
-        :param sev: The standard events corresponding to the filters. Has shape ``(N, M)``.
-        :type sev: np.ndarray
-        :param nps: The noise power spectra corresponding to the filters, as stored by :class:`cait.versatile.NPS` (one-sided PSD in V^2/Hz). Note that nps has shape ``(N, M//2+1)``. The NPS has to be computed with the same timebase as the data in the DataHandler (``dh.dt_us``), or with ``dt_us`` if you specify it.
-        :type nps: np.ndarray
+        :param of: The optimum filter(s) to use. One for each selected channel, i.e. a multi-channel :class:`cait.versatile.OF` of shape ``(N, M//2+1)`` where ``N`` is the number of channels and ``M`` is the record length, or a list of single-channel filters. Its timebase has to be the one of the DataHandler (``dh.dt_us``).
+        :type of: Union[OF, List[OF]]
+        :param sev: The standard events corresponding to the filters, as a :class:`cait.versatile.SEV` of shape ``(N, M)`` or a list of single-channel standard events.
+        :type sev: Union[SEV, List[SEV]]
+        :param nps: The noise power spectra corresponding to the filters, as a :class:`cait.versatile.NPS` (one-sided PSD in V^2/Hz) of shape ``(N, M//2+1)`` or a list of single-channel noise power spectra.
+        :type nps: Union[NPS, List[NPS]]
         :param only_channels: If you only want to calculate the SI for some of the channels in 'group', you can specify the channel index/indices here. The sizes of ``of``, ``sev`` and ``nps`` have to match the number of selected channels. Defaults to None, i.e. all channels in 'group' are used.
         :type only_channels: Union[int, List[int]], optional
         :param window: If True, a Tukey window is applied to the events before filtering. Defaults to False.
@@ -889,8 +899,6 @@ class FeaturesMixin(object):
         :type batch_size: int, optional
         :param preview: If True, an interactive preview of the fit for the first selected channel opens up instead of calculating and saving anything. Defaults to False.
         :type preview: bool, optional
-        :param dt_us: The microsecond timebase of the recording, needed to convert the NPS (V^2/Hz) for the Shape Indicator. Defaults to None, i.e. the timebase of the DataHandler (``dh.dt_us``) is used. Only specify it if the timebase of the DataHandler is not the one of the NPS (e.g. ``dt_us=nps.dt_us`` for a :class:`cait.versatile.NPS` object).
-        :type dt_us: int, optional
 
         .. note::
             The output dataset ``shape_indicator`` has shape ``(n_channels, n_events)`` where ``n_channels`` is the number of channels in ``group``. Channels which were not selected with ``only_channels`` are filled with -404 (indicating missing values). Events whose fit window exceeds the record window have an SI of NaN.
@@ -932,9 +940,6 @@ class FeaturesMixin(object):
             # Calculate the Shape Indicator
             dh.calc_shape_indicator("events", of=of, sev=sev, nps=nps)
         """
-        if dt_us is None:
-            dt_us = self.dt_us
-
         n_ch_total = self.get_event_iterator(group=group).n_channels
         n_ev = len(self.get_event_iterator(group=group))
 
@@ -945,12 +950,21 @@ class FeaturesMixin(object):
         else:
             selected_channels = list(only_channels)
 
-        of, sev, nps = np.atleast_2d(of), np.atleast_2d(sev), np.atleast_2d(nps)
+        of = _split_channels(of, vai.OF, "of")
+        sev = _split_channels(sev, vai.SEV, "sev")
+        nps = _split_channels(nps, vai.NPS, "nps")
+
+        # The timebase of the objects has to be the one of the data
+        for name, objs in (("of", of), ("sev", sev), ("nps", nps)):
+            for o in objs:
+                if o.dt_us != self.dt_us:
+                    raise ValueError(f"Timebase of {name} ({o.dt_us} us) does not match the one of the DataHandler ({self.dt_us} us).")
+
         if len(set([
             a := len(selected_channels),
-            b := of.shape[0],
-            c := sev.shape[0],
-            d := nps.shape[0],
+            b := len(of),
+            c := len(sev),
+            d := len(nps),
         ])) > 1:
             raise ValueError(f"The number of OF, SEV and NPS channels must match the number of selected channels. Got {b}, {c}, {d} (and {a} selected channels).")
 
@@ -966,7 +980,7 @@ class FeaturesMixin(object):
             events = self.get_event_iterator(group=group, channel=ch).with_processing(with_processing)
 
             # The function is configured for one channel at a time
-            f = vai.ShapeIndicator(of=of[i], sev=sev[i], nps=nps[i], window=window, dt_us=dt_us)
+            f = vai.ShapeIndicator(of=of[i], sev=sev[i], nps=nps[i], window=window)
 
             if preview:
                 return vai.Preview(events, f, backend="plotly")

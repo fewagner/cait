@@ -30,23 +30,21 @@ class ShapeIndicator(ScalarFncBaseclass):
     SI. The scale depends on the setup (see the note below).
 
     The function only supports single-channel events and expects events with their
-    baseline removed (e.g. ``it.with_processing(vai.RemoveBaseline())``).
+    baseline removed (e.g. ``it.with_processing(vai.RemoveBaseline())``). The filter,
+    standard event and noise power spectrum have to be single-channel objects (e.g.
+    ``md.of[0]``) with the same microsecond timebase, which is used to convert the NPS.
 
     :param of: The optimum filter of the channel, shape ``(M//2+1,)``.
-    :type of: np.ndarray
+    :type of: OF
     :param sev: The standard event of the channel, shape ``(M,)``.
-    :type sev: np.ndarray
-    :param nps: The noise power spectrum of the channel, shape ``(M//2+1,)``, as stored
-        by :class:`cait.versatile.NPS`: a one-sided power spectral density in V^2/Hz. It is
-        converted internally to the noise power per bin used in Eqs. 3.2 and 6.2.
-    :type nps: np.ndarray
+    :type sev: SEV
+    :param nps: The noise power spectrum of the channel, shape ``(M//2+1,)``: a one-sided
+        power spectral density in V^2/Hz. It is converted internally to the noise power per
+        bin used in Eqs. 3.2 and 6.2, using the timebase of the object.
+    :type nps: NPS
     :param window: If True, a Tukey window is applied to events (and the standard
         event) before filtering. Defaults to False.
     :type window: bool, optional
-    :param dt_us: The microsecond timebase of the recording. Needed for the conversion of
-        the NPS. If None, it is read from ``nps`` (which works if ``nps`` is a
-        :class:`cait.versatile.NPS` object). Defaults to None.
-    :type dt_us: int, optional
 
     :return: The Shape Indicator. NaN if the fit window exceeds the record window.
     :rtype: float
@@ -69,7 +67,7 @@ class ShapeIndicator(ScalarFncBaseclass):
         md = vai.MockData()
         it = md.get_event_iterator()[0].with_processing(vai.RemoveBaseline())
 
-        f = vai.ShapeIndicator(of=md.of[0], sev=md.sev[0], nps=md.nps[0], dt_us=md.dt_us)
+        f = vai.ShapeIndicator(of=md.of[0], sev=md.sev[0], nps=md.nps[0])
 
         # Calculate the SI of all events
         si = vai.apply(f, it)
@@ -81,21 +79,29 @@ class ShapeIndicator(ScalarFncBaseclass):
 
     def __init__(
         self,
-        of: np.ndarray,
-        sev: np.ndarray,
-        nps: np.ndarray,
+        of: "OF",
+        sev: "SEV",
+        nps: "NPS",
         window: bool = False,
-        dt_us: int = None,
     ):
-        # vai.NPS objects carry their timebase, so it is read before nps is cast to an array.
-        if dt_us is None:
-            dt_us = getattr(nps, "dt_us", None)
-        if dt_us is None:
+        # Imported here to avoid a circular import (the analysis objects use the plotting
+        # module, which in turn uses the iterators, which import the event functions).
+        from ...analysisobjects import NPS, OF, SEV
+
+        for name, obj, cls in (("of", of, OF), ("sev", sev, SEV), ("nps", nps, NPS)):
+            if not isinstance(obj, cls):
+                raise TypeError(
+                    f"Input argument '{name}' has to be a {cls.__name__} object. "
+                    f"Got {type(obj).__name__}."
+                )
+        # The objects carry the timebase needed to convert the NPS (V^2/Hz) to the noise power
+        # per bin, so it does not have to be given separately.
+        if not (of.dt_us == sev.dt_us == nps.dt_us):
             raise ValueError(
-                "The timebase of the NPS is needed to convert it from V^2/Hz to the noise "
-                "power per bin: pass a cait.versatile.NPS object as 'nps' or give 'dt_us'."
+                "The timebases of 'of', 'sev' and 'nps' have to be the same. "
+                f"Got {of.dt_us}, {sev.dt_us} and {nps.dt_us} us."
             )
-        self._dt_us = dt_us
+        dt_us = sev.dt_us
 
         self._of = np.array(of)
         self._sev = np.array(sev, dtype=float)
@@ -181,8 +187,6 @@ class ShapeIndicator(ScalarFncBaseclass):
         self._si = np.nan
 
     def __call__(self, event: np.ndarray) -> float:
-        self._reset_state()
-
         event = np.asarray(event, dtype=float)
         if event.ndim != 1:
             raise ValueError(
@@ -203,7 +207,7 @@ class ShapeIndicator(ScalarFncBaseclass):
         window_start = peak_pos - self._half_window
         window_end = window_start + self._fit_window
         if window_start < 0 or window_end > self._n_samples:
-            return self._si
+            return np.nan
 
         self._window_slice = slice(window_start, window_end)
         event_window = self._filtered_event[self._window_slice]
@@ -244,6 +248,9 @@ class ShapeIndicator(ScalarFncBaseclass):
         return 'none'
 
     def preview(self, event: np.ndarray) -> dict:
+        # The intermediate results are only needed here, so they are reset here (and not in
+        # every call) to not show the fit of the previous event if the fit window is invalid.
+        self._reset_state()
         si = self(event)
 
         # Preview keeps every trace whose name is new and only updates traces whose name already
