@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Union
 
 import numpy as np
 from scipy.optimize import minimize, lsq_linear
@@ -181,8 +181,8 @@ class _TemplateCachePoly:
     :type fit_onset: bool, optional
     :param max_shift: The maximum shift value (in samples) to search for a minimum. The onset fit will search the minimum for shifts in ``(-max_shift, +max_shift)``. Defaults to 50 samples
     :type max_shift: int, optional
-    :param exp_tau: Exponential decay rate(s) τ to be included in the baseline model.
-    :type exp_tau: List, optional
+    :param exp_tau: Optional positive exponential time constant, or a list of positive time constants. Each value adds an exponential baseline component. Its units must match those of xdata.
+    :type exp_tau: float or list of float or None
     """
     def __init__(self, 
                  sev: np.ndarray, 
@@ -190,16 +190,14 @@ class _TemplateCachePoly:
                  order: int, 
                  fit_onset: bool = True,
                  max_shift: int = 50,
-                 exp_tau: float = None
+                 exp_tau: Union[float, List[float], None] = None
                 ):
         self._sev = sev
         self._xdata = xdata
         self._order = order
         self._fit_onset = fit_onset
         self._max_shift = max_shift
-        #self._baseline_type = baseline_type
         self._exp_tau = exp_tau
-        #self._sev_dt_us = sev._dt_us
         
         if exp_tau is None:
             self._exp_tau = None
@@ -378,8 +376,8 @@ class TemplateFit(ScalarFncBaseclass):
     :type fit_onset: bool
     :param max_shift: The maximum shift value (in samples) to search for a minimum. The onset fit will search the minimum for shifts in ``(-max_shift, +max_shift)``.
     :type max_shift: int
-    :param exp_tau: Optional, baseline fit will include exponential decays with decay time constants τ . The units need to match provided xdata (e.g. ms). If xdata is not provided, exp_tau needs to be in units of inverse samples.
-    :type exp_tau: float
+    :param exp_tau: If set, baseline fit will include exponential decays with decay time constants τ. The units need to match provided xdata (e.g. ms). If xdata is not provided, it defaults to an array from 0 to 1. In this case exp_tau needs to be adjusted accordingly.
+    :type exp_tau: float or list of float or None
     
     :return: Tuple of fit result, optimal shift, and RMS value ``([amplitude, constant_bl_coeff, linear_bl_coeff, ...], shift, rms)``. If you set ``fit_onset=False``, the ``shift`` value will just be 0. If the fit fails, all fit parameters are set to 0 and the RMS value is set to -404.
     :rtype: Tuple[np.ndarray, int, float]
@@ -423,7 +421,7 @@ class TemplateFit(ScalarFncBaseclass):
                  xdata: List[float] = None,
                  fit_onset: bool = True,
                  max_shift: int = 50,
-                 exp_tau: float = None
+                 exp_tau: Union[float, List[float], None] = None
                 ):
         if np.array(sev).ndim>1:
             raise ValueError(f"{self.__class__.__name__} can only process single-channel data. Multi-dimensional templates are not supported. For correlated template fits (multi-dimensional), use TemplateFitCorrelated.")

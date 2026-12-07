@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Union
 import warnings
 
 import numpy as np
@@ -29,7 +29,7 @@ class _TemplateCacheCorrelated:
     :param max_shift: The maximum shift value (in samples) to search for a minimum. The onset fit will search the minimum for shifts in ``(-max_shift, +max_shift)``. Defaults to 50 samples
     :type max_shift: int, optional
     :param exp_tau: Optional decay time constant(s), per channel, for exponential components in the baseline. Units must match xdata.
-    :type exp_tau: float or sequence, optional
+    :type exp_tau: list of (float, list of float, or None), or None
     """
     def __init__(self, 
                  sev: np.ndarray, 
@@ -37,8 +37,11 @@ class _TemplateCacheCorrelated:
                  order: List[int], 
                  fit_onset: List[bool],
                  max_shift: int = 50,
-                 exp_tau: List = None):
-        
+                 exp_tau: Union[
+                            List[Union[float, List[float], None]],
+                            None,
+                        ] = None
+                 ):
         self._sev = sev
         self._n_channels = sev.shape[0]
         self._xdata = xdata
@@ -204,8 +207,8 @@ class TemplateFitCorrelated(ScalarFncBaseclass):
     :type fit_onset: List[bool]
     :param max_shift: The maximum shift value (in samples) to search for a minimum. The onset fit will search the minimum for shifts in ``(-max_shift, +max_shift)``.
     :type max_shift: int
-    :param exp_tau: Exponential decay time constant(s) for each channel's baseline. A scalar applies to every channel; otherwise provide a sequence of taus per channel. Units must match xdata.
-    :type exp_tau: float or sequence, optional
+    :param exp_tau: Exponential decay time constant(s) for each channel's baseline. A scalar applies to every channel; otherwise provide a sequence of taus per channel. Units must match xdata which defaults to a range from 0 to 1.
+    :type exp_tau: float, list of float, list of (float, list of float, or None), or None
     
     :return: Tuple of fit result, optimal shift, and RMS value ``([[amplitude_ch0, constant_bl_coeff_ch0, linear_bl_coeff_ch0, ...], [amplitude_ch1, constant_bl_coeff_ch1, linear_bl_coeff_ch1, ...]], shift, [rms_ch0, rms_ch1, ...])``. If you set ``fit_onset=False``, the ``shift`` value will just be 0. If the fit fails, all fit parameters are set to 0 and the RMS value is set to -404. If different orders of baseline polynomials are used for different channels, the output is extended to the largest used polynomial order (i.e. unused coefficients are 0).
     :rtype: Tuple[np.ndarray, int, np.ndarray]
@@ -249,7 +252,12 @@ class TemplateFitCorrelated(ScalarFncBaseclass):
                  xdata: List[float] = None,
                  fit_onset: List[bool] = True,
                  max_shift: int = 50,
-                 exp_tau: List = None
+                 exp_tau: Union[
+                            float,
+                            List[float],
+                            List[Union[float, List[float], None]],
+                            None,
+                        ] = None
                  ):
         
         if not (np.array(sev).ndim == 2):
