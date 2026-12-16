@@ -259,7 +259,7 @@ def _mixed_of_helper(event, of_list, filter_groups):
 
 def _inverse(noise_model, norm):
     """
-    Calculate the inverse of the NPS/NCM for every filter group.
+    Calculate the inverse of the NPS/NCM for every filter group, and apply a normalization.
  
     Noise covariance matrices are converted to the same shape ``(F, R, R)``, where ``F=M//2+1`` is the number of frequency bins, M the record window length and R the size of the group.
 
@@ -274,7 +274,7 @@ def _inverse(noise_model, norm):
     noise_model = np.asarray(noise_model)
     if noise_model.ndim == 1:                        # NPS: (n_freqs) -> (1, 1, n_freqs)
         noise_model = noise_model.real[None, None]
-    noise_model = np.moveaxis(noise_model, -1, 0)    #NCM: (n_ch, n_ch, n_freqs) -> (n_freqs, n_ch, n_ch)
+    noise_model = np.moveaxis(noise_model, -1, 0)    # NCM: (n_ch, n_ch, n_freqs) -> (n_freqs, n_ch, n_ch)
     inverse_cov = np.zeros(noise_model.shape, dtype=np.complex128)
     
     # The 0-th bin is not inverted (its noise power is zero after baseline removal) and stays 0, so it does not contribute to chi2.
@@ -300,7 +300,6 @@ def _pad_channels(groups):
     since the matching rows/columns of the inverse covariance are zero).
 
     e.g. for groups = [(0, 1), 2], _pad_channels(groups) returns [(0, 1), (2, 2)]
-    
     """
     max_size = max(len(g) for g in groups)
     out = np.empty((len(groups), max_size), dtype=np.int64)
