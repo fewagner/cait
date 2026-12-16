@@ -913,7 +913,8 @@ class OFPulseHeight(ScalarFncBaseclass):
                 eval_pos,
             )
         else:
-            chi2 = chi2_red = -404*np.ones(self._n_filters)
+            chi2 = np.full(eval_ph.shape, -404.0, dtype=float)
+            chi2_red = np.full(eval_ph.shape, -404.0, dtype=float)
 
         return (
             eval_ph,
