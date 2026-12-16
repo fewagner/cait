@@ -312,7 +312,7 @@ def test_rms():
             out = f(np.roll(ev, shift, axis=-1))
             of_dict = {k: v for k, v in zip(f.names(), out)}
             assert np.allclose([of_dict["of_rms"], of_dict["of_peak_rms"]], 0, atol=1e-7)
-            
+
 @pytest.mark.parametrize(
     "case, batch_size",
     [
@@ -325,71 +325,90 @@ def test_rms():
     ],
 )
 def test_ofpulseheight_chi2_shapes(case, batch_size):
+    record_length = 2**12
+    dt_us = 10
     n_events = 17
     n_direct_events = 7
-    record_length = 2**12
-    n_channels = 3 if case == "grouped_2d" else 2
-
-    md = vai.MockData(
-        n_events=n_events,
-        n_channels=n_channels,
-        record_length=record_length,
-        dt_us=10,
-    )
-    it = md.get_event_iterator()
     n_freqs = record_length // 2 + 1
 
+    # MockData always has two channels; use it for OFs and SEVs.
+    md = vai.MockData(
+        n_events=n_events,
+        record_length=record_length,
+        dt_us=dt_us,
+    )
+
+    nps = vai.NPS(np.ones(n_freqs), dt_us=dt_us)
+
     if case == "single":
+        event_iterator = md.get_event_iterator()[0]
+
         f = vai.OFPulseHeight(
             of=md.of[0],
             sev=md.sev[0],
-            nps=[vai.NPS(np.ones(n_freqs), dt_us=md.dt_us)],
+            nps=[nps],
         )
-        event_iterator = it[0]
+
         expected_direct_shape = (n_direct_events, 1)
         expected_apply_shape = (n_events,)
 
     elif case == "multi":
+        event_iterator = md.get_event_iterator()
+
         f = vai.OFPulseHeight(
             of=md.of,
             sev=md.sev,
-            nps=[
-                vai.NPS(np.ones(n_freqs), dt_us=md.dt_us),
-                vai.NPS(np.ones(n_freqs), dt_us=md.dt_us),
-            ],
+            nps=[nps, nps],
         )
-        event_iterator = it
+
         expected_direct_shape = (n_direct_events, 2)
         expected_apply_shape = (n_events, 2)
 
-    else:  # grouped_2d
-        # Diagonal, unit-noise covariance matrix for channels 0 and 1.
-        ncm_01 = np.zeros((2, 2, n_freqs))
-        ncm_01[0, 0] = 1
-        ncm_01[1, 1] = 1
+    elif case == "grouped_2d":
+        # MockStream, unlike MockData, supports three channels.
+        stream = vai.MockStream(
+            rate_Hz=1,
+            seed=137,
+            pulse_shape=[
+                [0.3, 0.5, 0.3, 0.01, 4.0],
+                [0.3, 0.5, 0.3, 0.01, 4.0],
+                [0.5, 0.5, 0.3, 0.1, 10.0]
+            ],
+            baseline_sig=[0.001, 0.002, 0.005],
+        )
+
+        event_iterator = stream.get_event_iterator(
+            ["Ch0", "Ch1", "Ch2"],
+            record_length=record_length,
+            inds=[(4 + i) * record_length for i in range(n_events)],
+        )
+
+        # Simple diagonal NCM for the 2D group (channels 0 and 1).
+        ncm_array = np.zeros((2, 2, n_freqs))
+        ncm_array[0, 0, :] = 1.0
+        ncm_array[1, 1, :] = 1.0
+        ncm = vai.NCM(ncm_array, dt_us=dt_us)
 
         f = vai.OFPulseHeight(
-            of=md.of,
-            sev=md.sev,
+            of=[md.of[0], md.of[1], md.of[1]],
+            sev=[md.sev[0], md.sev[1], md.sev[1]],
             filter_groups=[(0, 1), 2],
             relative_to=[None, None],
-            nps=[
-                vai.NCM(ncm_01, dt_us=md.dt_us),
-                vai.NPS(np.ones(n_freqs), dt_us=md.dt_us),
-            ],
+            nps=[ncm, nps],
         )
-        event_iterator = it
+
+        # Three input channels, but only two filter groups.
         expected_direct_shape = (n_direct_events, 2)
         expected_apply_shape = (n_events, 2)
 
-    # Direct evaluation of a batch.
+    # Direct batch call.
     events = event_iterator.grab(list(range(n_direct_events)))
     direct_result = dict(zip(f.names(), f(events)))
 
     assert direct_result["of_chi2"].shape == expected_direct_shape
     assert direct_result["of_chi2_red"].shape == expected_direct_shape
 
-    # Iterator evaluation, including an incomplete final batch.
+    # Iterator path; batch size 5 leaves a final batch of size 2.
     applied_result = dict(
         zip(
             f.names(),
