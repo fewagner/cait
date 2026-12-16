@@ -312,3 +312,90 @@ def test_rms():
             out = f(np.roll(ev, shift, axis=-1))
             of_dict = {k: v for k, v in zip(f.names(), out)}
             assert np.allclose([of_dict["of_rms"], of_dict["of_peak_rms"]], 0, atol=1e-7)
+            
+@pytest.mark.parametrize(
+    "case, batch_size",
+    [
+        ("single", 1),
+        ("single", 5),
+        ("multi", 1),
+        ("multi", 5),
+        ("grouped_2d", 1),
+        ("grouped_2d", 5),
+    ],
+)
+def test_ofpulseheight_chi2_shapes(case, batch_size):
+    n_events = 17
+    n_direct_events = 7
+    record_length = 2**12
+    n_channels = 3 if case == "grouped_2d" else 2
+
+    md = vai.MockData(
+        n_events=n_events,
+        n_channels=n_channels,
+        record_length=record_length,
+        dt_us=10,
+    )
+    it = md.get_event_iterator()
+    n_freqs = record_length // 2 + 1
+
+    if case == "single":
+        f = vai.OFPulseHeight(
+            of=md.of[0],
+            sev=md.sev[0],
+            nps=[vai.NPS(np.ones(n_freqs), dt_us=md.dt_us)],
+        )
+        event_iterator = it[0]
+        expected_direct_shape = (n_direct_events, 1)
+        expected_apply_shape = (n_events,)
+
+    elif case == "multi":
+        f = vai.OFPulseHeight(
+            of=md.of,
+            sev=md.sev,
+            nps=[
+                vai.NPS(np.ones(n_freqs), dt_us=md.dt_us),
+                vai.NPS(np.ones(n_freqs), dt_us=md.dt_us),
+            ],
+        )
+        event_iterator = it
+        expected_direct_shape = (n_direct_events, 2)
+        expected_apply_shape = (n_events, 2)
+
+    else:  # grouped_2d
+        # Diagonal, unit-noise covariance matrix for channels 0 and 1.
+        ncm_01 = np.zeros((2, 2, n_freqs))
+        ncm_01[0, 0] = 1
+        ncm_01[1, 1] = 1
+
+        f = vai.OFPulseHeight(
+            of=md.of,
+            sev=md.sev,
+            filter_groups=[(0, 1), 2],
+            relative_to=[None, None],
+            nps=[
+                vai.NCM(ncm_01, dt_us=md.dt_us),
+                vai.NPS(np.ones(n_freqs), dt_us=md.dt_us),
+            ],
+        )
+        event_iterator = it
+        expected_direct_shape = (n_direct_events, 2)
+        expected_apply_shape = (n_events, 2)
+
+    # Direct evaluation of a batch.
+    events = event_iterator.grab(list(range(n_direct_events)))
+    direct_result = dict(zip(f.names(), f(events)))
+
+    assert direct_result["of_chi2"].shape == expected_direct_shape
+    assert direct_result["of_chi2_red"].shape == expected_direct_shape
+
+    # Iterator evaluation, including an incomplete final batch.
+    applied_result = dict(
+        zip(
+            f.names(),
+            vai.apply(f, event_iterator.with_batchsize(batch_size)),
+        )
+    )
+
+    assert applied_result["of_chi2"].shape == expected_apply_shape
+    assert applied_result["of_chi2_red"].shape == expected_apply_shape
