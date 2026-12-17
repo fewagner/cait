@@ -20,6 +20,8 @@ class MockData(DataSourceBaseClass):
     :type record_length: int, optional
     :param dt_us: Microsecond time base of the pulse traces to simulate. Defaults to 10.
     :type dt_us: int, optional
+    :param n_channels: Number of channels to simulate. Defaults to 2.
+    :type dt_us: int, optional
 
     :return: Object providing mock data.
     :rtype: MockData
@@ -108,7 +110,7 @@ class MockData(DataSourceBaseClass):
     @property
     @lru_cache(maxsize=None)
     def nps(self):
-        rand = np.random.normal(size=(100, self._n_channels, self._record_length))
+        rand = np.random.normal(size=(100, self.n_channels, self._record_length))
         nps = np.mean(np.abs(np.fft.rfft(rand))**2, axis=0)
         return NPS(nps, dt_us=self.dt_us)
     
