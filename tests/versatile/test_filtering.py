@@ -350,7 +350,7 @@ def test_ofpulseheight_chi2_shapes(case, batch_size):
         )
 
         expected_direct_shape = (n_direct_events, 1)
-        expected_apply_shape = (n_events,)
+        expected_apply_shape = (n_events, 1)
 
     elif case == "multi":
         event_iterator = md.get_event_iterator()
@@ -373,6 +373,11 @@ def test_ofpulseheight_chi2_shapes(case, batch_size):
                 [0.3, 0.5, 0.3, 0.01, 4.0],
                 [0.3, 0.5, 0.3, 0.01, 4.0],
                 [0.5, 0.5, 0.3, 0.1, 10.0]
+            ],
+            tp_shape=[
+                [0.5, 0.5, 0.3, 0.01, 20.0],
+                [0.5, 0.5, 0.3, 0.01, 10.0],
+                [0.5, 0.5, 0.3, 0.01, 10.0],
             ],
             baseline_sig=[0.001, 0.002, 0.005],
         )
