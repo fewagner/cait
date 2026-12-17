@@ -54,14 +54,30 @@ class MockData(DataSourceBaseClass):
         template0 = pulse_template(self._t, 0, 0.5, 0.5, 0.3*dt_us, 0.1*dt_us, 1*dt_us)
         # Move maximum to 1/4th of record window
         t0 = -self._t[np.argmax(template0)]
-        
-        # Pulse templates for n channels (with randomly generated time constants)
-        low_bounds  = np.array([0.2*dt_us, 0.01*dt_us, 0.4*dt_us])
-        high_bounds = np.array([0.3*dt_us, 0.10*dt_us, 1.0*dt_us])
-        params = np.random.default_rng().uniform(low_bounds, high_bounds, size=(n_channels, 3))
+
+        # Use original parameters for 2-channel case (backward compatibility)
+        base_params = np.array([
+            [0.3 * dt_us, 0.10 * dt_us, 1.0 * dt_us],
+            [0.3 * dt_us, 0.01 * dt_us, 0.4 * dt_us],
+        ])
+
+        if n_channels <= 2:
+            params = base_params[:n_channels]
+        else:
+            low_bounds = np.array([0.25 * dt_us, 0.005 * dt_us, 0.2 * dt_us])
+            high_bounds = np.array([0.35 * dt_us, 0.08 * dt_us, 0.8 * dt_us])
+
+            # Use a fixed seed for reproducibility
+            extra_params = np.random.default_rng(1234).uniform(
+                low_bounds,
+                high_bounds,
+                size=(n_channels - 2, 3),
+            )
+            params = np.vstack([base_params, extra_params])
+
         self._template = np.stack([
-            pulse_template(self._t, t0, 0.5, 0.5, *params[i])
-            for i in range(n_channels)
+            pulse_template(self._t, t0, 0.5, 0.5, *channel_params)
+            for channel_params in params
         ])
         self._template = self._template/np.max(self._template, axis=-1, keepdims=True)
 
