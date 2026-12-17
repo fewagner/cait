@@ -27,17 +27,19 @@ class MockData(DataSourceBaseClass):
     def __init__(self, 
                  n_events: int = 100,
                  record_length: int = 16384,
-                 dt_us: int = 10):
-        super().__init__(n_events=n_events, record_length=record_length, dt_us=dt_us)
+                 dt_us: int = 10,
+                 n_channels: int = 2):
+        super().__init__(n_events=n_events, record_length=record_length, dt_us=dt_us, n_channels=n_channels)
         
         self._n_events = n_events
         self._record_length = record_length
         self._dt_us = dt_us
+        self._n_channels = n_channels
 
         # Random pulse heights with mean 5V
-        self._phs = np.random.normal(5, 0.5, (2, n_events))
+        self._phs = np.random.normal(5, 0.5, (n_channels, n_events))
         # Random offsets between -3 and 3 V
-        self._offsets = 6*np.random.rand(2, n_events) - 3
+        self._offsets = 6*np.random.rand(n_channels, n_events) - 3
         # Random seeds to get reproducible noise traces
         self._rand_seeds = np.random.randint(0, 1000, size=n_events)
         # Fake trigger timestamps
@@ -50,10 +52,15 @@ class MockData(DataSourceBaseClass):
         template0 = pulse_template(self._t, 0, 0.5, 0.5, 0.3*dt_us, 0.1*dt_us, 1*dt_us)
         # Move maximum to 1/4th of record window
         t0 = -self._t[np.argmax(template0)]
-        # Pulse templates for two channels
-        self._template = np.array([
-            pulse_template(self._t, t0, 0.5, 0.5, 0.3*dt_us, 0.1*dt_us, 1*dt_us),
-            pulse_template(self._t, t0, 0.5, 0.5, 0.3*dt_us, 0.01*dt_us, 0.4*dt_us)
+        # Pulse templates for n channels (with randomly generated time constants)
+        low_bounds  = np.array([0.2*dt_us, 0.01*dt_us, 0.4*dt_us])
+        high_bounds = np.array([0.3*dt_us, 0.10*dt_us, 1.0*dt_us])
+
+        params = np.random.default_rng().uniform(low_bounds, high_bounds, size=(n_channels, 3))
+
+        self._template = np.stack([
+            pulse_template(self._t, t0, 0.5, 0.5, *params[i])
+            for i in range(n_channels)
         ])
         self._template = self._template/np.max(self._template, axis=-1, keepdims=True)
 
@@ -102,7 +109,7 @@ class MockData(DataSourceBaseClass):
     @property
     @lru_cache(maxsize=None)
     def nps(self):
-        rand = np.random.normal(size=(100, 2, self._record_length))
+        rand = np.random.normal(size=(100, self._n_channels, self._record_length))
         nps = np.mean(np.abs(np.fft.rfft(rand))**2, axis=0)
         return NPS(nps, dt_us=self.dt_us)
     
@@ -116,7 +123,7 @@ class MockData(DataSourceBaseClass):
     
     @property
     def n_channels(self):
-        return 2
+        return self._n_channels
     
     @property
     def record_length(self):
