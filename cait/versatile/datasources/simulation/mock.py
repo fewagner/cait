@@ -21,7 +21,7 @@ class MockData(DataSourceBaseClass):
     :param dt_us: Microsecond time base of the pulse traces to simulate. Defaults to 10.
     :type dt_us: int, optional
     :param n_channels: Number of channels to simulate. Defaults to 2.
-    :type dt_us: int, optional
+    :type n_channels: int, optional
 
     :return: Object providing mock data.
     :rtype: MockData
