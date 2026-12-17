@@ -52,12 +52,11 @@ class MockData(DataSourceBaseClass):
         template0 = pulse_template(self._t, 0, 0.5, 0.5, 0.3*dt_us, 0.1*dt_us, 1*dt_us)
         # Move maximum to 1/4th of record window
         t0 = -self._t[np.argmax(template0)]
+        
         # Pulse templates for n channels (with randomly generated time constants)
         low_bounds  = np.array([0.2*dt_us, 0.01*dt_us, 0.4*dt_us])
         high_bounds = np.array([0.3*dt_us, 0.10*dt_us, 1.0*dt_us])
-
         params = np.random.default_rng().uniform(low_bounds, high_bounds, size=(n_channels, 3))
-
         self._template = np.stack([
             pulse_template(self._t, t0, 0.5, 0.5, *params[i])
             for i in range(n_channels)
