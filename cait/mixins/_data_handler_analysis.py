@@ -1,12 +1,21 @@
+import warnings
 from collections import Counter
+from typing import List, Optional, Tuple, Union
 
 import h5py
 import numpy as np
+from deprecation import deprecated
 from scipy.stats import norm
 from tqdm.auto import tqdm
 
+import cait.versatile as vai
+
 from ..calibration import PulserModel, light_yield_correction
 from ..cuts import controlpulse_stability, rate_cut, testpulse_stability
+# Imported from the submodule (not via 'vai') because it is used as a default
+# argument, i.e. evaluated while 'cait.versatile' may still be initializing.
+from ..versatile.analysisobjects.aggregation import (Aggregation,
+                                                     AggSlidingMedian)
 
 # -----------------------------------------------------------
 # CLASS
@@ -215,7 +224,200 @@ class AnalysisMixin(object):
                         )
 
 
-    def calc_controlpulse_stability(self, 
+    def calc_stability(
+            self,
+            group: Union[str, List[str]],
+            channel: int,
+            cut_method: str = "sigma",
+            bounds: Tuple[float, float] = (-3, 3),
+            aggregation: Optional[Aggregation] = AggSlidingMedian(window=0.5, param_scale=1),
+            *,
+            x: Union[str, np.ndarray] = "controlpulses/hours",
+            y: Union[str, np.ndarray] = "controlpulses/pulse_height",
+            max_x_gap: float = np.inf,
+            param_scale: float = 1,
+            tag: str = "",
+            preview: bool = False,
+    ):
+        """
+        Determine stable and instable intervals from y-values (by default control pulse heights) over x-values (by default the hours of the control pulses), and flag the data in ``group`` accordingly. The flags are saved as dataset ``stability`` (or ``stability-<tag>``, see ``tag``) in ``group`` (``True`` for stable).
+
+        This is a thin wrapper around :class:`vai.Stability <cait.versatile.Stability>`. Refer to its documentation for a description of how data points are judged and how instable intervals are determined. It replaces :func:`dh.calc_controlpulse_stability <cait.mixins.AnalysisMixin.calc_controlpulse_stability>` (deprecated).
+
+        ``x`` and ``y`` can either be DataHandler datasets, specified as ``'<group>/<dataset>'`` strings (like in ``dh['<group>/<dataset>']``), or numpy arrays. Datasets with one row per channel (e.g. ``'controlpulses/pulse_height'``) are reduced to the row of ``channel``.
+
+        To flag the data in ``group``, the stability is evaluated on the dataset **of the same name as** ``x`` in ``group``. E.g. for ``x='controlpulses/hours'``, the stability is evaluated on ``'<group>/hours'``. If ``x`` is a numpy array, it has to be in hours, and ``'<group>/hours'`` is used, too. If you need more specific behavior, use :class:`vai.Stability <cait.versatile.Stability>` directly.
+
+        :param group: The group(s) whose data is flagged, e.g. ``'events'`` or ``['events', 'testpulses', 'controlpulses']``. The flags are saved to the dataset ``stability`` (or ``stability-<tag>``) of shape ``(nmbr_channels, N)`` in each group, in the row of ``channel``.
+        :type group: Union[str, List[str]]
+        :param channel: The channel of ``y`` (if ``y`` is a dataset with one row per channel) and the row of the ``stability`` dataset(s) which the flags are written to.
+        :type channel: int
+        :param cut_method: How data points are judged. One of ``'fixed'``, ``'quantile'`` or ``'sigma'``. See :class:`vai.Stability <cait.versatile.Stability>`. Defaults to ``'sigma'``.
+        :type cut_method: str, optional
+        :param bounds: Lower and upper bound used by ``cut_method``. See :class:`vai.Stability <cait.versatile.Stability>`. Defaults to ``(-3, 3)``, i.e. data points further than three (robustly estimated) standard deviations away from the trend are bad.
+        :type bounds: Tuple[float, float], optional
+        :param aggregation: How the y-values are aggregated over x (the trend which the data points are compared to). If None, the bounds apply to the y-values themselves. Notice that the aggregation has its own ``param_scale`` which has to fit the units of ``x``; a warning is issued if it differs from ``param_scale``. Defaults to a sliding median with a window of half an hour (for ``x`` in hours), i.e. ``vai.AggSlidingMedian(window=0.5, param_scale=1)``.
+        :type aggregation: Optional[Aggregation], optional
+        :param x: The x-values (in hours) of the data points, either as a ``'<group>/<dataset>'`` string or as numpy array. Defaults to ``'controlpulses/hours'``.
+        :type x: Union[str, np.ndarray], optional
+        :param y: The y-values of the data points, either as a ``'<group>/<dataset>'`` string or as numpy array. Defaults to ``'controlpulses/pulse_height'``.
+        :type y: Union[str, np.ndarray], optional
+        :param max_x_gap: Gaps between consecutive data points which are larger than this value (in hours, see ``param_scale``) are instable. Defaults to ``np.inf``, i.e. gaps are not considered.
+        :type max_x_gap: float, optional
+        :param param_scale: Conversion factor between ``max_x_gap`` and the units of ``x``. Defaults to 1, i.e. both are in hours.
+        :type param_scale: float, optional
+        :param tag: A string that is appended to the name of the output dataset (e.g. to keep several stability cuts side by side). This string is appended with a hyphen, i.e. for ``tag="abs"`` the flags are saved as ``stability-abs``. Defaults to an empty string, i.e. the flags are saved as ``stability``.
+        :type tag: str, optional
+        :param preview: If True, an interactive preview of the stability cut (see :func:`vai.Stability.preview <cait.versatile.Stability.preview>`) is returned and nothing is written to the DataHandler. Defaults to False.
+        :type preview: bool, optional
+
+        After calculation, a short summary (fraction of good data points, of stable time and of stable data per group) is printed.
+
+        :return: The Stability object (e.g. to access the ``instable_intervals``, or to flag other data), or the preview widget if ``preview=True``.
+        :rtype: Union[vai.Stability, ipywidgets.VBox]
+
+        **Example:**
+
+        .. code-block:: python
+
+            import cait as ai
+            import cait.versatile as vai
+
+            dh = ai.DataHandler(...)
+
+            # Preview the stability cut on the control pulses of channel 0 ...
+            dh.calc_stability("events", 0, preview=True)
+
+            # ... and flag events, testpulses and controlpulses once you are happy
+            stability = dh.calc_stability(
+                ["events", "testpulses", "controlpulses"],
+                channel=0,
+                cut_method="sigma",
+                bounds=(-3, 3),
+                aggregation=vai.AggSlidingMedian(window=0.5, param_scale=1),
+                max_x_gap=0.5, # no control pulses for > 0.5 hours is instable
+            )
+            flag_stable = dh["events/stability", 0]
+
+            # Instable intervals (in hours)
+            stability.instable_intervals
+
+            # Additionally require an absolute window of control pulse heights
+            # (saved separately as 'stability-abs'), and combine both flags
+            dh.calc_stability(
+                "events",
+                channel=0,
+                cut_method="fixed",
+                bounds=(1.1, 1.5),
+                aggregation=None,
+                tag="abs",
+            )
+            flag_stable = dh["events/stability", 0] & dh["events/stability-abs", 0]
+        """
+        groups = [group] if isinstance(group, str) else list(group)
+        if not all(isinstance(g, str) for g in groups) or len(groups) == 0:
+            raise TypeError(f"Input argument 'group' has to be a string or a non-empty list of strings. Got {group}.")
+        if not 0 <= channel < self.nmbr_channels:
+            raise ValueError(f"Input argument 'channel' has to be in [0, {self.nmbr_channels}). Got {channel}.")
+
+        # Resolve x and y to 1D arrays. 'x_name' is the dataset which the stability
+        # is evaluated on in the target groups (see docstring).
+        x, x_name = self._resolve_stability_input(x, "x", channel)
+        y, y_name = self._resolve_stability_input(y, "y", channel)
+        x_name = "hours" if x_name is None else x_name
+        if x.shape != y.shape:
+            raise ValueError(f"Inputs 'x' and 'y' must have the same length. Got {x.size} and {y.size}.")
+
+        # The aggregation's own param_scale (if any) should match the units of x, too.
+        agg_scale = getattr(aggregation, "_init_kwargs", {}).get("param_scale")
+        if agg_scale is not None and not np.isclose(agg_scale, param_scale):
+            warnings.warn(f"The 'param_scale' of the aggregation ({agg_scale}) differs from the 'param_scale' of calc_stability ({param_scale}). Both should describe the units of 'x' (by default hours, i.e. 'param_scale=1').", UserWarning)
+
+        # Load the x-values of all target groups before calculating anything, such
+        # that missing datasets are reported right away.
+        x_groups = {g: self._resolve_stability_input(f"{g}/{x_name}", "x", channel)[0] for g in groups}
+
+        # Constructing the Stability object validates all cut arguments.
+        stability = vai.Stability(
+            x=x,
+            y=y,
+            cut_method=cut_method,
+            aggregation=aggregation,
+            bounds=bounds,
+            max_x_gap=max_x_gap,
+            param_scale=param_scale,
+        )
+
+        if preview:
+            return stability.preview(xlabel=x_name, ylabel=y_name if y_name is not None else "y")
+
+        # Short summary. Stable time is the data range minus the instable intervals
+        # (both in units of x).
+        x_range = np.max(x) - np.min(x)
+        instable = np.sum(np.diff(stability.instable_intervals, axis=1))
+        n_good = np.sum(stability.flag)
+        print(f"Good data points: {n_good}/{x.size} ({100*n_good/x.size:.2f}%)")
+        if x_range > 0:
+            print(f"Stable {x_name}: {x_range - instable:.3f}/{x_range:.3f} ({100*(1 - instable/x_range):.2f}%)")
+
+        # Flag and save
+        for g, x_g in x_groups.items():
+            flag = stability(x_g)
+            print(f"Stable in group '{g}': {np.sum(flag)}/{flag.size} ({100*np.mean(flag) if flag.size else 0:.2f}%)")
+            self.set(
+                g,
+                **{"stability" + (f"-{tag}" if tag else ""): flag},
+                dtype=bool,
+                n_channels=self.nmbr_channels,
+                channel=channel,
+                change_existing=True,
+                overwrite_existing=True,
+                write_to_virtual=False,
+            )
+
+        return stability
+
+    def _resolve_stability_input(self, value: Union[str, np.ndarray], arg_name: str, channel: int):
+        """
+        Resolve an input of :func:`calc_stability` to a 1D array. Strings are interpreted as ``'<group>/<dataset>'`` and loaded from the DataHandler; datasets with one row per channel are reduced to the row of ``channel``. Arrays are used as they are.
+
+        :param value: Dataset string or array.
+        :type value: Union[str, np.ndarray]
+        :param arg_name: Name of the argument (for error messages).
+        :type arg_name: str
+        :param channel: Channel to select for datasets with one row per channel.
+        :type channel: int
+
+        :return: The 1D data and the name of the dataset (None for arrays).
+        :rtype: Tuple[np.ndarray, Optional[str]]
+        """
+        name = None
+        if isinstance(value, str):
+            parts = value.split("/")
+            if len(parts) != 2 or not all(parts):
+                raise ValueError(f"Input argument '{arg_name}' has to be of the form '<group>/<dataset>'. Got '{value}'.")
+            if not self.exists(parts[0]):
+                raise KeyError(f"Group '{parts[0]}' (from '{value}') does not exist in the DataHandler.")
+            try:
+                value = self.get(*parts)
+            except KeyError:
+                raise KeyError(f"Dataset '{value}' does not exist in the DataHandler.") from None
+            name = parts[1]
+            # One row per channel. The number of rows does not have to match
+            # 'nmbr_channels' (e.g. if the data stems from a different file).
+            if value.ndim == 2:
+                if not channel < value.shape[0]:
+                    raise IndexError(f"Channel {channel} is not available in dataset '{parts[0]}/{name}' of shape {value.shape}.")
+                value = value[channel]
+
+        value = np.asarray(value)
+        if value.ndim != 1:
+            raise ValueError(f"Input argument '{arg_name}' has to be one-dimensional (or a dataset with one row per channel). Got shape {value.shape}.")
+
+        return value, name
+
+    @deprecated(deprecated_in="1.4.0", removed_in="2.0.0", details="Use DataHandler.calc_stability() instead.")
+    def calc_controlpulse_stability(self,
                                     channel: int, 
                                     significance: float = 3, 
                                     max_gap: float = 0.5, 
