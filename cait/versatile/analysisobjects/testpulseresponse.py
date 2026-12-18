@@ -63,7 +63,8 @@ def gauss_smoothing(x: np.ndarray, y: np.ndarray, width: float):
                 weights_total += current_weight
             
             j += 1
-            if i+j >= l-1:
+            # Stop at the end of the array (the last index l-1 is still included)
+            if i+j > l-1:
                 break
                 
             dt = x[i+j] - x[i]

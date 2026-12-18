@@ -12,6 +12,7 @@ develop
     - The ``preview`` methods of :class:`TestpulseResponse <cait.versatile.analysisobjects.testpulseresponse.TestpulseResponse>` and :class:`TransferFunction <cait.versatile.analysisobjects.transferfunction.TransferFunction>` objects can now also be called on instances (e.g. ``vai.TPRCubicSpline(kernel_length=0.1).preview(...)``), in which case the widgets start at the parameters of the instance. Called on the class (e.g. ``vai.TPRCubicSpline.preview(...)``), they start at the default parameters as before.
 
 - Fixes:
+    - The Gaussian smoothing of :class:`vai.TPRCubicSpline <cait.versatile.TPRCubicSpline>` ignored the last data point when smoothing all other data points. This slightly biased the testpulse response towards the end of the data (and thereby the energy calibration).
     - Previews of :class:`TestpulseResponse <cait.versatile.analysisobjects.testpulseresponse.TestpulseResponse>` and :class:`TransferFunction <cait.versatile.analysisobjects.transferfunction.TransferFunction>` objects ignored the parameters of the instance they were called on, including parameters without a widget (e.g. a ``param_scale`` other than the default for :class:`vai.TPRCubicSpline <cait.versatile.TPRCubicSpline>`).
     - Preview widgets no longer fail (integer parameters) or silently clip the value (float parameters) if an initial parameter lies outside the range of the widget. The range is extended instead.
 
