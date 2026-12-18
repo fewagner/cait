@@ -6,6 +6,7 @@ from ipywidgets import widgets
 
 from ...serialize import SerializingMixin
 from ..plot import Viewer
+from .helper import widgets_from_preview_inputs
 from .testpulseresponse import TestpulseResponse
 from .transferfunction import TransferFunction
 
@@ -462,32 +463,11 @@ class EnergyCalibration(SerializingMixin):
         #scale_time = lambda X: (X-first_data_x)*self._scale   
         #f"Time (h) since {np.array([first_data_x], dtype='datetime64[us]')[0].astype(datetime.datetime).strftime('%d-%b-%Y, %H:%M:%S')}, ({first_data_x})", 
                            
-        tpr_inputs, tf_inputs = dict(), dict()
-        
-        for inputs, obj in zip([tpr_inputs, tf_inputs], [self._init_tpr_obj, self._init_tf_obj]):
-            for k, v in obj._PREVIEW_INPUTS.items():
-                desc = k
-                val = obj._init_kwargs[k] if k in obj._init_kwargs.keys() else v["default"]
-                if v["dtype"] is bool:
-                    inputs[k] = widgets.Checkbox(
-                        description=desc, 
-                        value=val,
-                    )
-                elif v["dtype"] is float:
-                    inputs[k] = widgets.FloatSlider(
-                        description=desc, 
-                        value=val, 
-                        min=v["domain"][0], 
-                        max=v["domain"][1],
-                        step=(v["domain"][1]-v["domain"][0])/1000
-                    )
-                elif v["dtype"] is int:
-                    inputs[k] = widgets.Dropdown(
-                        description=desc, 
-                        value=val, 
-                        options=tuple(range(v["domain"][0], v["domain"][1]+1)),
-                    )
-                       
+        tpr_inputs = widgets_from_preview_inputs(self._init_tpr_obj._PREVIEW_INPUTS,
+                                                 self._init_tpr_obj._init_kwargs)
+        tf_inputs = widgets_from_preview_inputs(self._init_tf_obj._PREVIEW_INPUTS,
+                                                self._init_tf_obj._init_kwargs)
+
         def _on_tpr_value_change(*args, **kwargs):
             new_kwargs = self._init_tpr_obj._init_kwargs.copy()
             for k, v in tpr_inputs.items():

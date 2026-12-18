@@ -9,6 +9,7 @@ from ipywidgets import widgets
 
 from ...serialize import SerializingMixin
 from ..plot import Viewer
+from .helper import preview_method, widgets_from_preview_inputs
 
 
 ##########################################
@@ -226,14 +227,16 @@ class TestpulseResponse(SerializingMixin, ABC):
         """
         ...
     
-    @classmethod
-    def preview(cls, 
+    @preview_method
+    def preview(self, 
                 x: np.ndarray, 
                 tp_phs: np.ndarray, 
                 n_grid_points: int = 1000, 
                 **viewer_kwargs):
         """
         Plot the testpulses defined by ``(x, tp_phs)`` and preview the fit result.
+
+        The widgets start at the parameters this object was created with, and parameters without a widget keep the values this object was created with. This object itself is not modified. Can also be called on the class (e.g. ``vai.TPRPoly.preview(...)``), in which case the widgets start at the default parameters.
         
         :param ts: (Microsecond) timestamps of testpulses used for the calibration.
         :type ts: np.ndarray, shape (K,)
@@ -256,23 +259,20 @@ class TestpulseResponse(SerializingMixin, ABC):
         viewer.add_line(x=[], y=[], name="Fit")
         fit_x = np.linspace(np.min(x), np.max(x), n_grid_points)
         
-        inputs = dict()
-        for k, v in cls._PREVIEW_INPUTS.items():
-            if v["dtype"] is bool:
-                inputs[k] = widgets.Checkbox(description=k, value=v["default"])
-            elif v["dtype"] is float:
-                inputs[k] = widgets.FloatSlider(description=k, value=v["default"], min=v["domain"][0], max=v["domain"][1])
-            elif v["dtype"] is int:
-                inputs[k] = widgets.Dropdown(description=k, value=v["default"], options=tuple(range(v["domain"][0], v["domain"][1]+1)))
+        # Widgets start at the values this object was initialized with
+        inputs = widgets_from_preview_inputs(self._PREVIEW_INPUTS, self._init_kwargs)
         
         def _on_value_change(*args_not_used, **kwargs_not_used):
-            kwargs = {k: v.value for k,v in inputs.items()}
-            viewer.update_scatter(name="Fit", x=fit_x, y=cls(**kwargs).prepare(x, tp_phs)(fit_x))
+            # Start from all arguments of this object (such that arguments without
+            # widgets, e.g. 'param_scale', are kept) and overwrite those with widgets.
+            kwargs = dict(self._init_kwargs)
+            kwargs.update({k: v.value for k, v in inputs.items()})
+            viewer.update_scatter(name="Fit", x=fit_x, y=self.__class__(**kwargs).prepare(x, tp_phs)(fit_x))
             
         for i in inputs.values():
             i.observe(_on_value_change, "value")
         
-        # Run once to calculate the fit for default arguments
+        # Run once to calculate the fit for the initial arguments
         _on_value_change()
         
         return widgets.VBox(

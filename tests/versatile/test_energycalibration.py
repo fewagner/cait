@@ -48,7 +48,7 @@ def test_sanity_check_testpulse_response(tpr_obj):
         assert isinstance(tpe_values, np.ndarray), f"Calling the {tpr.__class__.__name__} instance must return a numpy array. Not {type(tpe_values)}."
         assert tpe_values.shape == np.shape(eval_ts), f"Calling the {tpr.__class__.__name__} instance must return a numpy array with the same shape as the input array 'x'. Got shapes {tpe_values.shape} and {np.shape(eval_ts)}."
 
-    tpr_obj.preview(x=TEST_TS, tp_phs=TEST_TPH[0], backend="plotly")
+    tpr.preview(x=TEST_TS, tp_phs=TEST_TPH[0], backend="plotly")
 
     # Test if errors are raised in case of shape mismatch:
     with pytest.raises(ValueError):
@@ -203,3 +203,50 @@ def test_energy_calibration(tpr_obj, tf_obj):
 
     # Try preview plotting
     my_ecal.preview(backend="plotly")
+    
+def _first_widgets_and_fit(box):
+    """Return the input widgets (by name) and the plotted fit line of a TestpulseResponse/TransferFunction preview."""
+    inputs = {w.description: w for w in box.children[0].children}
+    fit = [t for t in box.children[1].children[0].data if t.name == "Fit"][0]
+    return inputs, fit
+
+def test_tpr_preview_uses_init_arguments():
+    # Regression test: the preview starts at the parameters of the instance and keeps
+    # parameters without a widget (here 'param_scale').
+    from cait.versatile import TPRCubicSpline, TPRPoly
+    x = np.linspace(0, 10, 100)
+    y = 10 + 0.1*x + sp.stats.norm.rvs(scale=0.05, size=100, random_state=SEED)
+    x_grid = np.linspace(0, 10, 1000)
+
+    tpr = TPRCubicSpline(kernel_length=1, param_scale=1)
+    inputs, fit = _first_widgets_and_fit(tpr.preview(x, y, backend="plotly"))
+    assert inputs["kernel_length"].value == 1
+    assert np.allclose(fit.y, TPRCubicSpline(kernel_length=1, param_scale=1).prepare(x, y)(x_grid))
+
+    inputs["kernel_length"].value = 2
+    assert np.allclose(fit.y, TPRCubicSpline(kernel_length=2, param_scale=1).prepare(x, y)(x_grid))
+
+    inputs, _ = _first_widgets_and_fit(TPRPoly(poly_order=3).preview(x, y, backend="plotly"))
+    assert inputs["poly_order"].value == 3
+
+def test_tf_preview_uses_init_arguments():
+    from cait.versatile import TFPoly
+    tpas = np.array([1., 2., 3., 5.])
+    tp_phs = np.sqrt(tpas)
+
+    inputs, _ = _first_widgets_and_fit(TFPoly(poly_deg=2, fix_at_yaxis=False, y_intercept=0.3).preview(tpas, tp_phs, backend="plotly"))
+    assert {k: w.value for k, w in inputs.items()} == dict(poly_deg=2, fix_at_yaxis=False, y_intercept=0.3)
+
+def test_preview_on_class():
+    # Called on the class, 'preview' behaves like a classmethod and starts at the default parameters
+    # (without any warning). Called on an instance, it starts at the parameters of the instance.
+    import warnings
+
+    from cait.versatile import TFPoly, TPRPoly
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        inputs, _ = _first_widgets_and_fit(TPRPoly.preview(TEST_TS, TEST_TPH[0], backend="plotly"))
+        assert inputs["poly_order"].value == TPRPoly._PREVIEW_INPUTS["poly_order"]["default"]
+
+        inputs, _ = _first_widgets_and_fit(TFPoly.preview(TEST_TPAS, np.sqrt(TEST_TPAS), backend="plotly"))
+        assert inputs["poly_deg"].value == TFPoly._PREVIEW_INPUTS["poly_deg"]["default"]
