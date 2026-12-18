@@ -69,3 +69,40 @@ Transfer Functions
    :show-inheritance:
 .. autoclass:: TFPoly
    :show-inheritance:
+
+Stability
+~~~~~~~~~
+A :class:`~cait.versatile.Stability` object determines instable intervals (usually in time) from some quantity which should be constant if the detector is stable, e.g. control pulse heights. Calling the object with other x-values (e.g. event timestamps) flags them as stable or instable. In short:
+
+- The quantity is aggregated over x (e.g. by a sliding median) using an :class:`~cait.versatile.analysisobjects.aggregation.Aggregation`. Data points whose deviation from this aggregate lies outside the limits of the chosen cut method are **bad**, all others are **good**.
+- Every run of consecutive bad data points makes the span from the **last good data point before** the run to the **first good data point after** the run instable (both included), because we do not know when in between the instability started or ended. A single bad data point thus excludes the span between its two neighbors, and a single good data point between two bad runs does not make anything stable.
+- Optionally, gaps between data points which are larger than ``max_x_gap`` are instable, too.
+- x-values before the first or after the last data point are always instable.
+
+See :class:`~cait.versatile.Stability` below for the details and an example.
+
+.. currentmodule:: cait.versatile
+
+.. autoclass:: Stability
+   :members:
+   :show-inheritance:
+
+Aggregations
+------------
+
+.. currentmodule:: cait.versatile.analysisobjects.aggregation
+
+.. autoclass:: Aggregation
+   :members:
+   :show-inheritance:
+
+.. currentmodule:: cait.versatile
+
+.. autoclass:: AggMedian
+   :show-inheritance:
+.. autoclass:: AggSlidingMedian
+   :show-inheritance:
+.. autoclass:: AggPoly
+   :show-inheritance:
+.. autoclass:: AggZero
+   :show-inheritance:
