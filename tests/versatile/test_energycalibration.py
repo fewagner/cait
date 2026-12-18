@@ -251,22 +251,62 @@ def test_preview_on_class():
         inputs, _ = _first_widgets_and_fit(TFPoly.preview(TEST_TPAS, np.sqrt(TEST_TPAS), backend="plotly"))
         assert inputs["poly_deg"].value == TFPoly._PREVIEW_INPUTS["poly_deg"]["default"]
 
-@pytest.mark.parametrize("width", [0.3, 1.0, 100.0])
-def test_gauss_smoothing(width):
-    # Regression test: the last data point was never included in the smoothed
-    # values of the other data points.
-    from cait.versatile.analysisobjects.testpulseresponse import gauss_smoothing
+def test_tpr_is_aggregation():
+    # TestpulseResponse objects delegate to aggregations ...
+    from cait.versatile import (AggCubicSpline, AggPoly, Stability,
+                                TPRCubicSpline, TPRPoly)
+    x, y = TEST_TS, TEST_TPH[0]
+    assert np.allclose(TPRPoly(poly_order=2).prepare(x, y)(TEST_EVAL_TS),
+                       AggPoly(poly_order=2).prepare(x, y)(TEST_EVAL_TS))
+    assert np.allclose(TPRCubicSpline(kernel_length=0.1).prepare(x, y)(TEST_EVAL_TS),
+                       AggCubicSpline(kernel_length=0.1).prepare(x, y)(TEST_EVAL_TS))
 
-    rng = np.random.default_rng(137)
-    x = np.sort(rng.uniform(0, 10, 50))
-    y = rng.standard_normal(50)
+    # ... and can be used wherever aggregations are accepted
+    stability = Stability(x, y, "sigma", TPRPoly(), (-3, 3))
+    assert stability.flag.shape == x.shape
 
-    # Brute force: Gaussian-weighted mean of all points closer than 3 sigma
-    dist = x[:, None] - x[None, :]
-    weights = sp.stats.norm.pdf(dist, scale=width)*(np.abs(dist) < 3*width)
-    expected = np.sum(weights*y[None, :], axis=1)/np.sum(weights, axis=1)
+def test_tpr_copies_are_independent():
+    # EnergyCalibration prepares shallow copies of one TestpulseResponse object for
+    # every TPA. The copies must not share their prepared state.
+    import copy
 
-    assert np.allclose(gauss_smoothing(x, y, width), expected)
+    from cait.versatile import TPRCubicSpline, TPRPoly
+    for tpr in [TPRPoly(), TPRCubicSpline()]:
+        first = copy.copy(tpr).prepare(TEST_TS, TEST_TPH[0])
+        second = copy.copy(tpr).prepare(TEST_TS, TEST_TPH[3])
+        assert not np.allclose(first(TEST_EVAL_TS), second(TEST_EVAL_TS))
+        with pytest.raises(RuntimeError):
+            tpr(TEST_EVAL_TS)
 
-    # For a very wide kernel, all smoothed values are (almost) the plain mean
-    assert np.allclose(gauss_smoothing(np.arange(5.), np.array([0., 0., 0., 0., 1.]), 1e6), 0.2)
+def test_tpr_cubic_spline_edges_and_duplicates():
+    from cait.versatile import TPRCubicSpline
+    x = np.linspace(0, 10, 50)
+    y = 10 + np.sin(x)
+
+    # Constant outside of the data range (instead of extrapolating)
+    tpr = TPRCubicSpline(kernel_length=1, param_scale=1).prepare(x, y)
+    assert tpr(-5) == tpr(0) and tpr(15) == tpr(10)
+
+    # Without smoothing, the spline goes through the testpulses
+    assert np.allclose(TPRCubicSpline(kernel_length=0, param_scale=1).prepare(x, y)(x), y)
+
+    # Duplicate x-values are averaged (instead of raising an error)
+    x_dup, y_dup = np.append(x, x[10]), np.append(y, y[10] + 1)
+    tpr_dup = TPRCubicSpline(kernel_length=0, param_scale=1).prepare(x_dup, y_dup)
+    assert np.isclose(tpr_dup(x[10]), y[10] + 0.5)
+
+def test_tpr_outliers_unsorted_input():
+    # Outlier detection works on the data ordered in x, i.e. it does not depend
+    # on the order of the input
+    from cait.versatile import TPRPoly
+    x = np.arange(12.)
+    y = np.array([1, 1, 1, 1, 2, 1, 0, 100, 2, 1, 1, 1.])
+    inds = np.random.default_rng(SEED).permutation(12)
+    with pytest.warns(UserWarning, match="outlier"):
+        tpr_sorted = TPRPoly(poly_order=0, remove_outliers=True).prepare(x, y)
+    with pytest.warns(UserWarning, match="outlier"):
+        tpr_unsorted = TPRPoly(poly_order=0, remove_outliers=True).prepare(x[inds], y[inds])
+    assert np.isclose(tpr_unsorted(0), tpr_sorted(0))
+    # The outlier is removed
+    assert tpr_sorted(0) < 2
+

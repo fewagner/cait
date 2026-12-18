@@ -3,11 +3,13 @@ from numbers import Integral
 
 import numba
 import numpy as np
+import scipy as sp
 from ipywidgets import widgets
 
 from ...serialize import SerializingMixin
 from ..plot import Viewer
-from .helper import preview_method, widgets_from_preview_inputs
+from .helper import (gauss_smoothing, preview_method,
+                     widgets_from_preview_inputs)
 
 
 ##########################################
@@ -404,6 +406,75 @@ class AggSlidingMedian(Aggregation):
         return np.reshape(
             np.interp(_sanitize_inputs_call(x), self._x, self._medians),
             np.shape(x),
+        )
+
+class AggCubicSpline(Aggregation):
+    """
+    Aggregate y-values by a cubic spline through Gaussian-smoothed data. This is the :class:`~cait.versatile.analysisobjects.aggregation.Aggregation` equivalent of :class:`vai.TPRCubicSpline <cait.versatile.TPRCubicSpline>` (and uses the same smoothing).
+
+    First, the y-values are smoothed with a Gaussian kernel (of standard deviation ``kernel_length``) over x. Then, a cubic spline is interpolated through the smoothed values. Data points with identical x-values are averaged before smoothing (a spline needs distinct nodes). Outside the range of the data, the aggregate is held constant at the value of the first/last data point (instead of extrapolating the cubic polynomials).
+
+    Compared to :class:`vai.AggSlidingMedian <cait.versatile.AggSlidingMedian>`, the aggregate is smooth, but less robust against outliers (the Gaussian smoothing is a weighted mean).
+
+    The kernel length can be specified in units different from the x-units using the ``param_scale`` argument. I.e. if the x-values are microsecond timestamps but you want to specify the kernel length in hours, you can set ``param_scale=1e-6/3600`` which converts microseconds to hours.
+
+    :param kernel_length: Size of the Gaussian smoothing (1 sigma of the distribution). Units of ``kernel_length`` are determined by ``param_scale``. If 0, no smoothing is performed, i.e. the spline goes through all (averaged) data points. Notice that this is not useful in :class:`vai.Stability <cait.versatile.Stability>` (the residuals would all be zero). Defaults to 0.5, i.e. with ``param_scale=1e-6/3600``, this corresponds to half an hour.
+    :type kernel_length: float, optional
+    :param param_scale: Conversion factor between the argument ``kernel_length`` and the units of the input x-values. Defaults to ``1e-6/3600`` (microseconds to hours).
+    :type param_scale: float, optional
+
+    For a general description on how to use it, see :class:`cait.versatile.analysisobjects.aggregation.Aggregation`.
+    """
+    _PREVIEW_INPUTS = {
+        "kernel_length": {"dtype": float, "default": 0.5, "domain": (0, 3)},
+    }
+    def __init__(self, kernel_length: float = 0.5, param_scale: float = 1e-6/3600):
+        super().__init__(kernel_length=kernel_length, param_scale=param_scale)
+
+        if not kernel_length >= 0:
+            raise ValueError(f"Input argument 'kernel_length' has to be non-negative. Not {kernel_length}.")
+        if not param_scale > 0:
+            raise ValueError(f"Input argument 'param_scale' has to be positive. Not {param_scale}.")
+
+        self._kernel_length = kernel_length
+        self._param_scale = param_scale
+        self._spline, self._constant = None, None
+
+    def prepare(self, x: np.ndarray, y: np.ndarray):
+        x, y = _sanitize_inputs_prepare(x, y)
+
+        # Average data points with identical x-values (x is sorted, so 'unique' keeps the order)
+        x, inverse, counts = np.unique(x, return_inverse=True, return_counts=True)
+        y = np.bincount(inverse, weights=y)/counts
+
+        self._x_min, self._x_max = x[0], x[-1]
+
+        # A single (distinct) data point: constant aggregate (no spline possible).
+        # Stored as a number (not as a lambda), so the object stays picklable.
+        if x.size == 1:
+            self._spline, self._constant = None, y[0]
+            return self
+
+        # Gaussian smoothing in units of 'kernel_length' (shifted for numerical precision)
+        if self._kernel_length > 0:
+            y = gauss_smoothing((x - self._x_min)*self._param_scale, y, self._kernel_length)
+        self._spline, self._constant = sp.interpolate.CubicSpline(x, y, extrapolate=False), None
+
+        return self
+
+    def __call__(self, x: np.ndarray):
+        if self._spline is None and self._constant is None:
+            raise RuntimeError("Need to run prepare first.")
+
+        in_shape = np.shape(x)
+        x = _sanitize_inputs_call(x)
+        if self._spline is None:
+            return np.reshape(np.full_like(x, self._constant), in_shape)
+
+        # Constant beyond the first/last data point
+        return np.reshape(
+            self._spline(np.clip(x, self._x_min, self._x_max)),
+            in_shape,
         )
 
 class AggPoly(Aggregation):

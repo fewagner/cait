@@ -102,6 +102,8 @@ Aggregations
    :show-inheritance:
 .. autoclass:: AggSlidingMedian
    :show-inheritance:
+.. autoclass:: AggCubicSpline
+   :show-inheritance:
 .. autoclass:: AggPoly
    :show-inheritance:
 .. autoclass:: AggZero

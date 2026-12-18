@@ -1,11 +1,16 @@
+import inspect
 import pickle
+import warnings
 
 import numpy as np
 import pytest
+import scipy as sp
 
 from cait.serialize.serialize import all_subclasses
-from cait.versatile import AggMedian, AggPoly, AggSlidingMedian, AggZero
+from cait.versatile import (AggCubicSpline, AggMedian, AggPoly,
+                            AggSlidingMedian, AggZero)
 from cait.versatile.analysisobjects.aggregation import Aggregation
+from cait.versatile.analysisobjects.helper import gauss_smoothing
 
 SEED = 137
 HOUR_US = 3600*1e6 # one hour in microseconds
@@ -18,15 +23,17 @@ TEST_X[::50] = TEST_X[1::50] # include duplicate x-values
 TEST_Y = 1.3 + 0.1*(TEST_X - START_US)/(3*HOUR_US) + 0.05*RNG.standard_normal(TEST_X.shape)
 TEST_EVAL_X = np.linspace(START_US - HOUR_US, START_US + 4*HOUR_US, 279) # shape (279,), extends beyond data
 
-# Dynamically load all children classes of Aggregation for general sanity checks.
-# Detailed tests (e.g. for specific input arguments) are done in dedicated test functions.
-all_aggs = all_subclasses(Aggregation)
+# Dynamically load all (non-abstract) children classes of Aggregation for general sanity
+# checks (this includes the TestpulseResponse classes). Detailed tests (e.g. for specific
+# input arguments) are done in dedicated test functions. The data is passed positionally,
+# because that is how aggregations are used (e.g. by Stability).
+all_aggs = [c for c in all_subclasses(Aggregation) if not inspect.isabstract(c)]
 
 @pytest.mark.parametrize("agg_obj", all_aggs)
 def test_sanity_check_aggregation(agg_obj):
     # Test for default arguments
     agg = agg_obj()
-    prepared_instance = agg.prepare(x=TEST_X, y=TEST_Y)
+    prepared_instance = agg.prepare(TEST_X, TEST_Y)
 
     assert isinstance(prepared_instance, agg.__class__), f"The 'prepare' method of {agg.__class__.__name__} must return the class instance, i.e. its last line has to be 'return self'."
 
@@ -50,28 +57,28 @@ def test_sanity_check_aggregation(agg_obj):
     assert isinstance(reconstructed, agg_obj)
     assert np.allclose(reconstructed.prepare(TEST_X, TEST_Y)(TEST_EVAL_X), prepared_instance(TEST_EVAL_X))
 
-    agg.preview(x=TEST_X, y=TEST_Y, backend="plotly")
+    agg.preview(TEST_X, TEST_Y, backend="plotly")
 
     # Test if errors are raised in case of invalid inputs:
     with pytest.raises(ValueError):
         # Unequal lengths of input
-        agg_obj().prepare(x=TEST_X[1:], y=TEST_Y)
+        agg_obj().prepare(TEST_X[1:], TEST_Y)
 
     with pytest.raises(ValueError):
         # Input not 1d
-        agg_obj().prepare(x=[[1,2,3], [3,4,5]], y=[[6,7,8], [9,10,11]])
+        agg_obj().prepare([[1,2,3], [3,4,5]], [[6,7,8], [9,10,11]])
 
     with pytest.raises(ValueError):
         # Empty input
-        agg_obj().prepare(x=[], y=[])
+        agg_obj().prepare([], [])
 
     with pytest.raises(ValueError):
         # Non-finite input
-        agg_obj().prepare(x=[1, 2, 3], y=[1, np.nan, 3])
+        agg_obj().prepare([1, 2, 3], [1, np.nan, 3])
 
     with pytest.raises(ValueError):
         # Prepare fine but wrong shape for __call__
-        agg_obj().prepare(x=TEST_X, y=TEST_Y)([TEST_EVAL_X[:10], TEST_EVAL_X[:10]])
+        agg_obj().prepare(TEST_X, TEST_Y)([TEST_EVAL_X[:10], TEST_EVAL_X[:10]])
 
     # Calling before 'prepare' is an error for all aggregations which store a state
     if agg_obj is not AggZero:
@@ -115,6 +122,49 @@ def test_agg_sliding_median_single_point():
 def test_agg_sliding_median_invalid_window(window):
     with pytest.raises(ValueError):
         AggSlidingMedian(window=window)
+
+@pytest.mark.parametrize("kernel_length", [0.1, 0.5, 2.0])
+def test_agg_cubic_spline(kernel_length):
+    # Within the data range: cubic spline through the Gaussian-smoothed data
+    x = np.unique(TEST_X)
+    y = TEST_Y[np.unique(TEST_X, return_index=True)[1]]
+    x_inside = TEST_EVAL_X[(TEST_EVAL_X >= x[0]) & (TEST_EVAL_X <= x[-1])]
+
+    agg = AggCubicSpline(kernel_length=kernel_length).prepare(x, y)
+    y_smooth = gauss_smoothing((x - x[0])/HOUR_US, y, kernel_length)
+    assert np.allclose(agg(x_inside), sp.interpolate.CubicSpline(x, y_smooth)(x_inside))
+
+    # Outside of the data range, the aggregate is held constant
+    assert agg(START_US - 10*HOUR_US) == agg(x[0])
+    assert agg(START_US + 10*HOUR_US) == agg(x[-1])
+
+def test_agg_cubic_spline_duplicates():
+    # Data points with identical x-values are averaged
+    x_dup = [0., 1., 1., 2., 3.]
+    y_dup = [1., 2., 4., 1., 1.]
+    agg_dup = AggCubicSpline(kernel_length=1, param_scale=1).prepare(x_dup, y_dup)
+    agg_avg = AggCubicSpline(kernel_length=1, param_scale=1).prepare([0., 1., 2., 3.], [1., 3., 1., 1.])
+    x_eval = np.linspace(-1, 4, 50)
+    assert np.allclose(agg_dup(x_eval), agg_avg(x_eval))
+
+def test_agg_cubic_spline_param_scale():
+    # Kernel length specified in seconds instead of hours must give the same result
+    agg_h = AggCubicSpline(kernel_length=0.5).prepare(TEST_X, TEST_Y)
+    agg_s = AggCubicSpline(kernel_length=1800, param_scale=1e-6).prepare(TEST_X, TEST_Y)
+    assert np.allclose(agg_h(TEST_EVAL_X), agg_s(TEST_EVAL_X))
+
+def test_agg_cubic_spline_single_point():
+    assert np.array_equal(AggCubicSpline().prepare([5., 5.], [2., 4.])([0., 5., 9.]), [3., 3., 3.])
+
+def test_agg_cubic_spline_no_smoothing():
+    # Without smoothing, the spline goes through all data points
+    x = np.unique(TEST_X)
+    y = TEST_Y[np.unique(TEST_X, return_index=True)[1]]
+    assert np.allclose(AggCubicSpline(kernel_length=0).prepare(x, y)(x), y)
+
+def test_agg_cubic_spline_invalid_kernel_length():
+    with pytest.raises(ValueError):
+        AggCubicSpline(kernel_length=-1)
 
 @pytest.mark.parametrize("poly_order", [0, 1, 2, 3])
 def test_agg_poly(poly_order):

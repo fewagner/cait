@@ -1,78 +1,18 @@
-import math
 import warnings
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 
-import numba
 import numpy as np
 import scipy as sp
-from ipywidgets import widgets
 
-from ...serialize import SerializingMixin
-from ..plot import Viewer
-from .helper import preview_method, widgets_from_preview_inputs
+from .aggregation import AggCubicSpline, Aggregation, AggPoly
+from .aggregation import \
+    _sanitize_inputs_prepare as _sanitize_inputs_prepare_aggregation
+from .helper import preview_method
 
 
 ##########################################
 ############ HELPER FUNCTIONS ############
 ##########################################
-@numba.njit
-def gauss_weight(x: float, sig: float):
-    return 1/(math.sqrt(2*math.pi)*sig)*math.exp(-1/2*(x/sig)**2)
-
-@numba.njit(parallel=True)
-def gauss_smoothing(x: np.ndarray, y: np.ndarray, width: float):
-    # The current implementation is memory-bound, meaning that calculations
-    # could be faster if memory handling is done more cleverly.
-    # One idea would be to process the data in chunks of size < 10000 because
-    # then it would fit into the high-speed memory.
-    # Additionally, the array access is quite 'back-and-forth', i.e. we probably
-    # get many cache misses.
-    l = x.shape[0]
-    arr_out = np.zeros((l,))
-    
-    for i in numba.prange(l):
-        current_weight = gauss_weight(0, width)
-        val = current_weight*y[i]
-        weights_total = current_weight
-        j = 0
-        dt = 0
-        
-        # Go to the left of the node as long as we are within 3 sigmas (in time).
-        # Add node value weighted by Gaussian.
-        while dt < 3*width:
-            # Prevent double counting.
-            if i-j != i:
-                current_weight = gauss_weight(dt, width)
-                val += current_weight*y[i-j]
-                weights_total += current_weight
-            
-            j += 1
-            if j > i:
-                break
-            dt = x[i] - x[i-j]
-        
-        j = 0
-        dt = 0
-        # Go to the right of the node as long as we are within 3 sigmas (in time).
-        # Add node value weighted by Gaussian.
-        while dt < 3*width:
-            # Prevent double counting.
-            if i+j != i:
-                current_weight = gauss_weight(dt, width)
-                val += current_weight*y[i+j]
-                weights_total += current_weight
-            
-            j += 1
-            # Stop at the end of the array (the last index l-1 is still included)
-            if i+j > l-1:
-                break
-                
-            dt = x[i+j] - x[i]
-        
-        arr_out[i] = val/weights_total
-        
-    return arr_out
-
 def _check_npoints_and_outliers(phs: np.ndarray):
     """Check if data contains 5-sigma outliers or less than 10 datapoints and issue warnings accordingly. Return flag of outliers, i.e. True means outlier."""
     outlier_flag = np.zeros(phs.shape, dtype=bool)
@@ -103,42 +43,40 @@ def _check_npoints_and_outliers(phs: np.ndarray):
     return outlier_flag
 
 def _sanitize_inputs_prepare(x: np.ndarray, tp_phs: np.ndarray, remove_outliers: bool = False):
-    orig_shape_x, orig_shape_tp_phs = np.shape(x), np.shape(tp_phs)
-    x = np.atleast_1d(x).astype(float)
-    tp_phs = np.atleast_1d(tp_phs).astype(float)
+    """
+    Validate and standardize the data passed to :func:`TestpulseResponse.prepare`: performs the checks of :class:`~cait.versatile.analysisobjects.aggregation.Aggregation` (shapes, empty or non-finite inputs; data is sorted by ``x``), warns about outliers and too few data points, and optionally removes outliers.
 
-    if not np.ndim(x)==1: 
-        raise ValueError(f"Array 'x' has to be 1d. Got shape {orig_shape_x}.")
-    if not np.ndim(tp_phs)==1: 
-        raise ValueError(f"Array 'tp_phs' has to be 1d. Got shape {orig_shape_tp_phs}.")
-    if x.shape != tp_phs.shape:
-        raise ValueError(f"Arrays 'x' and 'tp_phs' have to have same shape. Got shapes {orig_shape_x} and {orig_shape_tp_phs}.")
-    
+    :param x: Independent variable (usually (microsecond) timestamps).
+    :type x: array-like, shape (N,)
+    :param tp_phs: Testpulse heights.
+    :type tp_phs: array-like, shape (N,)
+    :param remove_outliers: If True, outliers are removed. Defaults to False.
+    :type remove_outliers: bool, optional
+
+    :return: Sorted ``x`` and correspondingly ordered ``tp_phs`` (without outliers if ``remove_outliers=True``).
+    :rtype: Tuple[np.ndarray, np.ndarray]
+    """
+    x, tp_phs = _sanitize_inputs_prepare_aggregation(x, tp_phs)
+
+    # Outlier detection relies on the data being ordered in x (which it is now)
     outlier_flag = _check_npoints_and_outliers(tp_phs)
-    
+
     if remove_outliers:
         x, tp_phs = x[~outlier_flag], tp_phs[~outlier_flag]
         n_outliers = np.sum(outlier_flag)
         if n_outliers > 0:
-            warnings.warn(f"{n_outliers} outlier(s) were automatically removed for TestpulseResponse. Remaining datapoints: {np.size(tp_phs)-n_outliers}", category=UserWarning)
-    
+            warnings.warn(f"{n_outliers} outlier(s) were automatically removed for TestpulseResponse. Remaining datapoints: {np.size(tp_phs)}", category=UserWarning)
+
     return x, tp_phs
-
-def _sanitize_inputs_call(x: np.ndarray):
-    orig_shape_x = np.shape(x)
-    x = np.atleast_1d(x).astype(float)
-
-    if not np.ndim(x)==1: 
-        raise ValueError(f"Array 'x' has to be 1d. Got shape {orig_shape_x}.")
-    
-    return x
 
 ##########################################
 ########## ABSTRACT BASE CLASS ###########
 ##########################################
-class TestpulseResponse(SerializingMixin, ABC):
+class TestpulseResponse(Aggregation):
     """
     Abstract object describing the height of testpulses over x (usually time) for a single testpulse amplitude (TPA).
+
+    A TestpulseResponse is an :class:`~cait.versatile.analysisobjects.aggregation.Aggregation` (of testpulse heights over x) which additionally warns about outliers and too few data points, and can remove outliers. The model itself is described by an aggregation (e.g. :class:`TPRPoly` uses :class:`vai.AggPoly <cait.versatile.AggPoly>`). Consequently, TestpulseResponse objects can also be used wherever aggregations are accepted (e.g. in :class:`vai.Stability <cait.versatile.Stability>`).
 
     :param remove_outliers: If True, pulse heights that deviate more than 5 sigma from the pulse heights trend will be removed. Note that we always recommend to REMOVE OUTLIERS MANUALLY before even starting the calibration! Defaults to False.
     :type remove_outliers: bool, optional
@@ -146,16 +84,15 @@ class TestpulseResponse(SerializingMixin, ABC):
     To add a specific model (e.g. piecewise cubic splines or polynomials), the following things need to be implemented:
 
     - :func:`TestpulseResponse.__init__`: Initialize the object with parameters that it needs (e.g. polynomial order) and call the constructor of the super class with those arguments.
-    - :func:`TestpulseResponse.prepare`: Takes a 1-d array of x-values (usually microsecond timestamps) of testpulses of A SINGLE testpulse amplitude and a 1-d array of the corresponding testpulse heights at these x-values (usually timestamps) and performs the fit over x. This method must return the object itself again. Must perform input shape validation, raise a ValueError in case of shape mismatch, and generate a UserWarning if there are outliers in the pulse-heights or less than 10 data points (you can use the function '_sanitize_inputs_prepare' to perform those checks).
-    - :func:`TestpulseResponse.__call__`: Takes a 1-d array of x-values (usually microsecond timestamps) and evaluates the polynomial (which was pre-calculated in :func:`TestpulseResponse.prepare`). Must perform input shape validation and raise a ValueError in case of shape mismatch (you can use the function '_sanitize_inputs_call' to perform those checks).
-    - If the class attribute ``_PREVIEW_INPUTS`` is defined, it will be used for interactively changing the arguments passed to ``__init__`` in the preview methods. See below for how they must be structured. You can only allow a subset of the input arguments to be varied, but all field names in ``_PREVIEW_INPUTS`` must be input arguments to ``__init__``.
+    - :func:`TestpulseResponse._get_aggregation`: Return a new (unprepared) :class:`~cait.versatile.analysisobjects.aggregation.Aggregation` which describes the model, built from the parameters of the object. :func:`TestpulseResponse.prepare` validates the data (and handles outliers) and then prepares this aggregation, and :func:`TestpulseResponse.__call__` evaluates it. If no suitable aggregation exists, implement it as an aggregation first (such that it can be used elsewhere, too).
+    - If the class attribute ``_PREVIEW_INPUTS`` is defined, it will be used for interactively changing the arguments passed to ``__init__`` in the preview methods. See :class:`~cait.versatile.analysisobjects.aggregation.Aggregation` for how they must be structured. You can only allow a subset of the input arguments to be varied, but all field names in ``_PREVIEW_INPUTS`` must be input arguments to ``__init__``.
 
-    The usage of this class is demonstrated below for the specific implementation of :class:`TPRPoly`. See the docstrings of the child classes for more information on the specific behavior. 
+    The usage of this class is demonstrated below for the specific implementation of :class:`TPRPoly`. See the docstrings of the child classes for more information on the specific behavior.
 
     **Example:**
 
     .. code-block:: python
-    
+
         import numpy as np
         import scipy as sp
         import cait.versatile as vai
@@ -178,149 +115,127 @@ class TestpulseResponse(SerializingMixin, ABC):
 
         # Every TestpulseResponse object can be plotted to interactively
         # try out different configuration parameters (even before instantiating):
-        vai.TPRPoly.preview(ts, tp_phs)  
+        vai.TPRPoly.preview(ts, tp_phs)
 
     .. automethod:: __call__
     """
-    _PREVIEW_INPUTS = {}
-    #{
-    #    "arg1": {"dtype": bool, "default": False}, # Results in Checkbox
-    #    "arg2": {"dtype": float, "default": 3.0, "domain": (1.0, 5.0)}, # Results in Slider
-    #    "arg3": {"dtype": int, "default": 1, "domain": (0, 4)} # Results in Dropdown
-    #}
-    
+    # Names of the plotted traces
+    _PLOT_NAME_DATA = "Testpulses"
+    _PLOT_NAME_AGGREGATE = "Fit"
+
     def __init__(self, remove_outliers: bool = False, **kwargs):
         super().__init__(remove_outliers=remove_outliers, **kwargs)
-        self._init_kwargs = dict(remove_outliers=remove_outliers, **kwargs)
-        
-    def __repr__(self):
-        return f"{self.__class__.__name__}({', '.join([f'{k}={v}' for k, v in self._init_kwargs.items()])})"
-    
+        self._aggregation = None
+
     @abstractmethod
+    def _get_aggregation(self):
+        """
+        Return a new (unprepared) aggregation which describes the model, built from the parameters of this object. A new object is needed for every call of :func:`TestpulseResponse.prepare`, because (shallow) copies of a TestpulseResponse must not share a prepared aggregation (see e.g. :class:`vai.EnergyCalibration <cait.versatile.EnergyCalibration>`).
+
+        :return: The aggregation.
+        :rtype: Aggregation
+        """
+        ...
+
     def prepare(self, x: np.ndarray, tp_phs: np.ndarray):
         """
         Precalculate the fit over x (usually time) given x-values (usually testpulse timestamps) and testpulse heights.
-        
+
         It is the caller's responsibility to only pass values corresponding to a single testpulse amplitude (TPA), AND that this data has been cleaned from outliers.
-        
+
         :param x: Independent variable of testpulses for the calibration (usually (microsecond) timestamps).
         :type x: np.ndarray, shape (N,)
         :param tp_phs: Pulse heights of testpulses used for the calibration.
         :type tp_phs: np.ndarray, shape (N,)
-        
+
         :return: This instance.
         :rtype: TestpulseResponse
         """
-        ...
-        
-    @abstractmethod
+        x, tp_phs = _sanitize_inputs_prepare(x, tp_phs, self._init_kwargs["remove_outliers"])
+        self._aggregation = self._get_aggregation().prepare(x, tp_phs)
+
+        return self
+
     def __call__(self, x: np.ndarray):
         """
         Return predicted testpulse heights for given x (usually timestamps).
-        
-        To use this method, 'prepare' has to be called beforehand.
-        
+
+        To use this method, :func:`TestpulseResponse.prepare` has to be called beforehand.
+
         :param x: Independent variable for where to evaluate the testpulse heights (usually (microsecond) timestamps).
         :type x: np.ndarray, shape (N,)
 
         :return: Predicted testpulse heights at given x-values.
         :rtype: np.ndarray, same shape as x
         """
-        ...
-    
+        if self._aggregation is None:
+            raise RuntimeError("Need to run prepare first.")
+
+        return self._aggregation(x)
+
     @preview_method
-    def preview(self, 
-                x: np.ndarray, 
-                tp_phs: np.ndarray, 
-                n_grid_points: int = 1000, 
+    def preview(self,
+                x: np.ndarray,
+                tp_phs: np.ndarray,
+                n_grid_points: int = 1000,
+                downsample_factor: int = 1,
                 **viewer_kwargs):
         """
-        Plot the testpulses defined by ``(x, tp_phs)`` and preview the fit result.
+        Plot the testpulses defined by ``(x, tp_phs)`` and preview the fit result. Only the plotly backend is supported.
 
         The widgets start at the parameters this object was created with, and parameters without a widget keep the values this object was created with. This object itself is not modified. Can also be called on the class (e.g. ``vai.TPRPoly.preview(...)``), in which case the widgets start at the default parameters.
-        
-        :param ts: (Microsecond) timestamps of testpulses used for the calibration.
-        :type ts: np.ndarray, shape (K,)
+
+        :param x: Independent variable of testpulses used for the calibration (usually (microsecond) timestamps).
+        :type x: np.ndarray, shape (K,)
         :param tp_phs: Pulse heights of testpulses used for the calibration.
         :type tp_phs: np.ndarray, shape (K,)
-        :param n_grid_points: Number of points used for plotting the fit.
-        :type n_grid_points: int
+        :param n_grid_points: Number of points used for plotting the fit. Defaults to 1000.
+        :type n_grid_points: int, optional
+        :param downsample_factor: Only plot every ``downsample_factor``-th testpulse (the fit is always calculated from all testpulses). Defaults to 1, i.e. no downsampling.
+        :type downsample_factor: int, optional
         :param viewer_kwargs: Additional keyword arguments for :class:`cait.versatile.plot.viewer.Viewer`.
         :type viewer_kwargs: Any
+
+        :return: Widget containing the input widgets and the plot.
+        :rtype: ipywidgets.VBox
         """
-        if "backend" in viewer_kwargs.keys() and viewer_kwargs["backend"] != "plotly":
-            raise NotImplementedError(f"Backend '{viewer_kwargs['backend']}' is currently not supported. Please use 'plotly'. ")
-        if "xlabel" not in viewer_kwargs.keys():
-            viewer_kwargs["xlabel"] = "x"
         if "ylabel" not in viewer_kwargs.keys():
             viewer_kwargs["ylabel"] = "Testpulse Pulse Height"
 
-        viewer = Viewer(**viewer_kwargs)
-        viewer.add_scatter(x=x, y=tp_phs, name="Testpulses")
-        viewer.add_line(x=[], y=[], name="Fit")
-        fit_x = np.linspace(np.min(x), np.max(x), n_grid_points)
-        
-        # Widgets start at the values this object was initialized with
-        inputs = widgets_from_preview_inputs(self._PREVIEW_INPUTS, self._init_kwargs)
-        
-        def _on_value_change(*args_not_used, **kwargs_not_used):
-            # Start from all arguments of this object (such that arguments without
-            # widgets, e.g. 'param_scale', are kept) and overwrite those with widgets.
-            kwargs = dict(self._init_kwargs)
-            kwargs.update({k: v.value for k, v in inputs.items()})
-            viewer.update_scatter(name="Fit", x=fit_x, y=self.__class__(**kwargs).prepare(x, tp_phs)(fit_x))
-            
-        for i in inputs.values():
-            i.observe(_on_value_change, "value")
-        
-        # Run once to calculate the fit for the initial arguments
-        _on_value_change()
-        
-        return widgets.VBox(
-            [
-                widgets.HBox(list(inputs.values())),
-                widgets.HBox([viewer.get_figure()])
-            ]
-        )
+        return super().preview(x, tp_phs, n_grid_points=n_grid_points, downsample_factor=downsample_factor, **viewer_kwargs)
 
 ##########################################
 ############# CHILD CLASSES ##############
 ##########################################
 class TPRUnity(TestpulseResponse):
     """
-    Do-Nothing class that is used to validate the automatic tests for all children of :class:`TestpulseResponse`.
+    Constant testpulse response (the mean of the testpulse heights). Mainly used to validate the automatic tests for all children of :class:`TestpulseResponse`.
 
-    :param kwargs: Additional keyword arguments for see :class:`cait.versatile.analysisobjects.testpulseresponse.TestpulseResponse`.
-    :type poly_order: Any
+    :param kwargs: Additional keyword arguments for :class:`cait.versatile.analysisobjects.testpulseresponse.TestpulseResponse`.
+    :type kwargs: Any
     """
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
-    def prepare(self, x: np.ndarray, tp_phs: np.ndarray):
-        x, tp_phs = _sanitize_inputs_prepare(x, tp_phs, self._init_kwargs["remove_outliers"])
-        self._mean_ph = np.mean(tp_phs)
-        return self
-    
-    def __call__(self, x: np.ndarray):
-        in_shape = np.shape(x)
-        x = _sanitize_inputs_call(x)
-        return np.reshape(self._mean_ph*np.ones_like(x), in_shape)
-    
+    def _get_aggregation(self):
+        # A least-squares fit of a constant is the mean
+        return AggPoly(poly_order=0)
+
 class TPRPoly(TestpulseResponse):
     """
-    Fit testpulse heights (globally) with a polynomial.
-    
+    Fit testpulse heights (globally) with a polynomial (see :class:`vai.AggPoly <cait.versatile.AggPoly>`).
+
     :param poly_order: Order of the polynomial. Defaults to 1 (i.e. a linear polynomial).
     :type poly_order: int, optional
-    :param kwargs: Additional keyword arguments for see :class:`cait.versatile.analysisobjects.testpulseresponse.TestpulseResponse`.
-    :type poly_order: Any
+    :param kwargs: Additional keyword arguments for :class:`cait.versatile.analysisobjects.testpulseresponse.TestpulseResponse`.
+    :type kwargs: Any
 
     This example just demonstrates how the interpolation function looks. For a general description on how to use it, see :class:`cait.versatile.analysisobjects.testpulseresponse.TestpulseResponse`.
 
     **Example:**
 
     .. code-block:: python
-    
+
         import numpy as np
         import scipy as sp
         import cait.versatile as vai
@@ -333,51 +248,35 @@ class TPRPoly(TestpulseResponse):
 
     .. image:: media/TPRPolyPreview.png
     """
-    _PREVIEW_INPUTS = {
-        "poly_order": {"dtype": int, "default": 1, "domain": (0, 4)},
-    }
+    _PREVIEW_INPUTS = AggPoly._PREVIEW_INPUTS
+
     def __init__(self, poly_order: int = 1, **kwargs):
         super().__init__(poly_order=poly_order, **kwargs)
-        self._poly_order = poly_order
-        self._fit_poly = None
-        
-    def prepare(self, x: np.ndarray, tp_phs: np.ndarray):
-        x, tp_phs = _sanitize_inputs_prepare(x, tp_phs, self._init_kwargs["remove_outliers"])
+        # Validates the arguments right away
+        self._get_aggregation()
 
-        # Scale so that x-axis has values in (0, 1) to improve stability
-        self._scale_ts = lambda X: (X-np.min(x))/(np.max(x)-np.min(x))
-        self._fit_poly = np.poly1d(np.polyfit(self._scale_ts(x), tp_phs, self._poly_order))
-        
-        return self
-        
-    def __call__(self, x: np.ndarray):
-        if self._fit_poly is None:
-            raise Exception("Need to run prepare first.")
-        
-        return np.reshape(
-            self._fit_poly(self._scale_ts(_sanitize_inputs_call(x))),
-            np.shape(x),
-        )
-        
+    def _get_aggregation(self):
+        return AggPoly(poly_order=self._init_kwargs["poly_order"])
+
 class TPRCubicSpline(TestpulseResponse):
     """
-    Fit testpulse heights with piecewise cubic polynomials. Optionally, Gaussian data smoothing is available before the spline interpolation is performed.
+    Fit testpulse heights with piecewise cubic polynomials. Optionally, Gaussian data smoothing is available before the spline interpolation is performed (see :class:`vai.AggCubicSpline <cait.versatile.AggCubicSpline>`). Testpulses with identical x-values are averaged, and outside the range of the testpulses, the fit is held constant at the value of the first/last testpulse.
 
     The smoothing can be specified in units different from the x-units using the ``param_scale`` argument. I.e. if the x values are microsecond timestamps but you want to specify the smoothing width (kernel length) in terms of hours, you can set ``param_scale=1e-6/3600`` which converts microseconds to hours.
-    
-    :param kernel_length: Size of the Gaussian smoothing (1 sigma of the distribution). Units of ``kernel_length`` are determined by ``param_scale``. Defaults to 0.5, i.e. with ``param_scale=1e-6/3600``, this corresponds to half an hour.
+
+    :param kernel_length: Size of the Gaussian smoothing (1 sigma of the distribution). Units of ``kernel_length`` are determined by ``param_scale``. If 0, no smoothing is performed, i.e. the spline goes through all testpulses. Defaults to 0.5, i.e. with ``param_scale=1e-6/3600``, this corresponds to half an hour.
     :type kernel_length: float, optional
     :param param_scale: Conversion factor between the argument ``kernel_length`` and the units of the input x-values. E.g. If the x-values are given in microseconds, but you want to specify the ``kernel_length`` in hours, you can set ``param_scale=1e-6/3600``. Defaults to ``1e-6/3600``.
     :type param_scale: float, optional
-    :param kwargs: Additional keyword arguments for see :class:`cait.versatile.analysisobjects.testpulseresponse.TestpulseResponse`.
-    :type poly_order: Any
+    :param kwargs: Additional keyword arguments for :class:`cait.versatile.analysisobjects.testpulseresponse.TestpulseResponse`.
+    :type kwargs: Any
 
     This example just demonstrates how the interpolation function looks. For a general description on how to use it, see :class:`cait.versatile.analysisobjects.testpulseresponse.TestpulseResponse`.
 
     **Example:**
 
     .. code-block:: python
-    
+
         import numpy as np
         import scipy as sp
         import cait.versatile as vai
@@ -389,42 +288,19 @@ class TPRCubicSpline(TestpulseResponse):
         vai.TPRCubicSpline.preview(ts, tp_phs)
 
     .. image:: media/TPRCubicSplinePreview.png
-    """
-    _PREVIEW_INPUTS = {
-        "kernel_length": {"dtype": float, "default": 0.5, "domain": (0, 3)},
-    }
-    def __init__(self, kernel_length: int = 0.5, param_scale: float = 1e-6/3600, **kwargs):
-        super().__init__(kernel_length=kernel_length, param_scale=param_scale, **kwargs)
-        
-        if kernel_length<0:
-            raise ValueError(f"Kernel length has to be a non-negative float. Not {kernel_length}.")
-            
-        self._kernel_length = kernel_length
-        self._scale = param_scale
-        self._fit_poly = None
-        
-    def prepare(self, x: np.ndarray, tp_phs: np.ndarray):
-        # Sanitize data
-        x, tp_phs = _sanitize_inputs_prepare(x, tp_phs, self._init_kwargs["remove_outliers"])
 
-        sort_inds = np.argsort(x)
-        x, tp_phs = x[sort_inds], tp_phs[sort_inds]
-        
-        if np.any(np.diff(x)<=0):
-            raise ValueError("For Cubic Spline interpolation, the testpulse x-values have to be unique (no duplications allowed) and monotonically increasing.")
-        
-        if self._kernel_length > 0:
-            tp_phs = gauss_smoothing((x-np.min(x))*self._scale, tp_phs, self._kernel_length)
-            
-        self._fit_poly = sp.interpolate.CubicSpline(x, tp_phs, extrapolate=True)
-            
-        return self
-    
-    def __call__(self, x: np.ndarray):
-        if self._fit_poly is None:
-            raise Exception("Need to run prepare first.")
-        
-        return np.reshape(
-            self._fit_poly(_sanitize_inputs_call(x)),
-            np.shape(x),
+    .. versionchanged:: 1.4.0
+        Outside the range of the testpulses, the fit is held constant (previously, the cubic polynomials were extrapolated). Testpulses with identical x-values are averaged (previously, a ``ValueError`` was raised). This changes the energy calibration for events before the first/after the last testpulse of a TPA.
+    """
+    _PREVIEW_INPUTS = AggCubicSpline._PREVIEW_INPUTS
+
+    def __init__(self, kernel_length: float = 0.5, param_scale: float = 1e-6/3600, **kwargs):
+        super().__init__(kernel_length=kernel_length, param_scale=param_scale, **kwargs)
+        # Validates the arguments right away
+        self._get_aggregation()
+
+    def _get_aggregation(self):
+        return AggCubicSpline(
+            kernel_length=self._init_kwargs["kernel_length"],
+            param_scale=self._init_kwargs["param_scale"],
         )

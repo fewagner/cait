@@ -44,3 +44,7 @@ There are two API layers that coexist:
 - Every function and class needs a reStructuredText docstring (`:param:`/`:type:`/`:return:`/`:rtype:`) covering all arguments. Include a short `**Example:**` code block where feasible, and an image when the function produces plots. Sphinx renders these docstrings into the docs.
 - All added features and fixed bugs have to be mentioned in `docs/source/changelog.rst` under the 'develop' heading. Backwards-incompatible changes need a changelog note in the docstring plus an instructive warning or exception. A renamed function keeps its old name, with a deprecation warning, until the next-but-one release.
 - Deviating from these rules is acceptable only when it clearly improves usability or readability. Extra effort or personal habit is not a reason to deviate.
+
+## Git usage
+- Make atomic commits
+- Use conventional commits guidelines (especially prefixes) for commit messages.

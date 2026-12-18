@@ -1,6 +1,8 @@
 import functools
+import math
 import types
 
+import numba
 import numpy as np
 from ipywidgets import widgets
 
@@ -89,3 +91,85 @@ class preview_method:
             return self._method(objtype(), *args, **kwargs)
 
         return class_call
+
+@numba.njit
+def gauss_weight(x: float, sig: float):
+    """
+    Value of a normal distribution with mean 0 and standard deviation ``sig`` at ``x``.
+
+    :param x: Position at which to evaluate the distribution.
+    :type x: float
+    :param sig: Standard deviation of the distribution.
+    :type sig: float
+
+    :return: Probability density at ``x``.
+    :rtype: float
+    """
+    return 1/(math.sqrt(2*math.pi)*sig)*math.exp(-1/2*(x/sig)**2)
+
+@numba.njit(parallel=True)
+def gauss_smoothing(x: np.ndarray, y: np.ndarray, width: float):
+    """
+    Smooth ``y`` over ``x`` with a Gaussian kernel. Each smoothed value is the Gaussian-weighted mean (standard deviation ``width``, in units of ``x``) of all y-values whose x-values are closer than ``3*width`` to the respective data point. Used by :class:`vai.TPRCubicSpline <cait.versatile.TPRCubicSpline>` and :class:`vai.AggCubicSpline <cait.versatile.AggCubicSpline>`.
+
+    :param x: Sorted (ascending) x-values.
+    :type x: np.ndarray, shape (N,)
+    :param y: Values to smooth.
+    :type y: np.ndarray, shape (N,)
+    :param width: Standard deviation of the Gaussian kernel (in units of ``x``).
+    :type width: float
+
+    :return: Smoothed y-values.
+    :rtype: np.ndarray, shape (N,)
+    """
+    # The current implementation is memory-bound, meaning that calculations
+    # could be faster if memory handling is done more cleverly.
+    # One idea would be to process the data in chunks of size < 10000 because
+    # then it would fit into the high-speed memory.
+    # Additionally, the array access is quite 'back-and-forth', i.e. we probably
+    # get many cache misses.
+    l = x.shape[0]
+    arr_out = np.zeros((l,))
+    
+    for i in numba.prange(l):
+        current_weight = gauss_weight(0, width)
+        val = current_weight*y[i]
+        weights_total = current_weight
+        j = 0
+        dt = 0
+        
+        # Go to the left of the node as long as we are within 3 sigmas (in time).
+        # Add node value weighted by Gaussian.
+        while dt < 3*width:
+            # Prevent double counting.
+            if i-j != i:
+                current_weight = gauss_weight(dt, width)
+                val += current_weight*y[i-j]
+                weights_total += current_weight
+            
+            j += 1
+            if j > i:
+                break
+            dt = x[i] - x[i-j]
+        
+        j = 0
+        dt = 0
+        # Go to the right of the node as long as we are within 3 sigmas (in time).
+        # Add node value weighted by Gaussian.
+        while dt < 3*width:
+            # Prevent double counting.
+            if i+j != i:
+                current_weight = gauss_weight(dt, width)
+                val += current_weight*y[i+j]
+                weights_total += current_weight
+            
+            j += 1
+            # Stop at the end of the array (the last index l-1 is still included)
+            if i+j > l-1:
+                break
+                
+            dt = x[i+j] - x[i]
+        
+        arr_out[i] = val/weights_total
+        
+    return arr_out

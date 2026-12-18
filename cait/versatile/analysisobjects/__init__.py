@@ -1,4 +1,5 @@
-from .aggregation import AggMedian, AggPoly, AggSlidingMedian, AggZero
+from .aggregation import (AggCubicSpline, AggMedian, AggPoly, AggSlidingMedian,
+                          AggZero)
 from .ecal import EnergyCalibration
 from .gof import BCC, GOF
 from .nps import NCM, NPS
